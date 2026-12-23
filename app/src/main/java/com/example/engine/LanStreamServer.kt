@@ -14,6 +14,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.LockSupport
 
 /**
  * Dual-protocol LAN transport server for Gendev Webcam:
@@ -65,6 +67,20 @@ class LanStreamServer(
     private val bytesSentWindow = AtomicLong(0)
     private val droppedPackets = AtomicLong(0)
     private val totalClients = AtomicInteger(0)
+    private val frameSequence = AtomicLong(0)
+    private val latestSendLatencyMs = AtomicLong(0)
+
+    private class PendingJpeg(val data: ByteArray, val timestampUs: Long, val seq: Long)
+
+    private val pendingJpeg = AtomicReference<PendingJpeg?>(null)
+    @Volatile
+    private var syncSenderThread: Thread? = null
+
+    val lastSendLatencyMs: Long
+        get() = latestSendLatencyMs.get()
+
+    val currentFrameSequence: Long
+        get() = frameSequence.get()
 
     val hasMjpegClients: Boolean
         get() = mjpegClients.isNotEmpty()
@@ -86,10 +102,14 @@ class LanStreamServer(
         if (running.getAndSet(true)) return
         tcpAcceptThread = Thread(::runTcpServer, "GendevTcpServer").apply { start() }
         httpAcceptThread = Thread(::runHttpServer, "GendevHttpServer").apply { start() }
+        syncSenderThread = Thread(::runSyncSenderLoop, "GendevSyncSender").apply { start() }
     }
 
     fun stop() {
         running.set(false)
+        pendingJpeg.set(null)
+        syncSenderThread?.let { LockSupport.unpark(it) }
+        syncSenderThread = null
         disconnectOutbound()
         h264Clients.forEach { it.close() }
         h264Clients.clear()
@@ -114,8 +134,8 @@ class LanStreamServer(
                 val startNs = System.nanoTime()
                 val socket = Socket()
                 socket.tcpNoDelay = true
-                socket.sendBufferSize = 256 * 1024
-                socket.connect(InetSocketAddress(host, port), 2500)
+                socket.sendBufferSize = 512 * 1024
+                socket.connect(InetSocketAddress(host, port), 2000)
                 val rtt = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(1)
                 onRttUpdated(rtt)
 
@@ -158,9 +178,41 @@ class LanStreamServer(
         broadcastFramed(PACKET_AUDIO, timestampUs, pcmData)
     }
 
+    /**
+     * Conflated latest-frame-wins JPEG enqueue.
+     * Never blocks the CameraX analyzer thread; stale unsent frames are dropped
+     * immediately so live video never drifts behind reality.
+     */
     fun broadcastJpegFrame(jpegData: ByteArray, timestampUs: Long) {
-        if (!hasH264Clients) return
-        broadcastFramed(PACKET_JPEG, timestampUs, jpegData)
+        if (!hasH264Clients && !hasMjpegClients) return
+        val seq = frameSequence.incrementAndGet()
+        val replaced = pendingJpeg.getAndSet(PendingJpeg(jpegData, timestampUs, seq))
+        if (replaced != null) {
+            droppedPackets.incrementAndGet()
+        }
+        syncSenderThread?.let { LockSupport.unpark(it) }
+    }
+
+    private fun runSyncSenderLoop() {
+        while (running.get()) {
+            val frame = pendingJpeg.getAndSet(null)
+            if (frame == null) {
+                LockSupport.parkNanos(50_000_000L) // 50ms idle park; woken immediately by unpark()
+                continue
+            }
+            val startNs = System.nanoTime()
+            if (hasH264Clients) {
+                broadcastFramed(PACKET_JPEG, frame.timestampUs, frame.data)
+            }
+            if (hasMjpegClients) {
+                broadcastMjpegFrame(frame.data)
+            }
+            val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+            latestSendLatencyMs.set(elapsedMs)
+            if (elapsedMs > 40L) {
+                onCongestionDetected(true)
+            }
+        }
     }
 
     fun broadcastHello(helloJson: JSONObject) {
@@ -265,7 +317,7 @@ class LanStreamServer(
             while (running.get()) {
                 val socket = server.accept()
                 socket.tcpNoDelay = true
-                socket.sendBufferSize = 256 * 1024
+                socket.sendBufferSize = 512 * 1024
                 val client = FramedClient(socket, isOutbound = false)
                 h264Clients.add(client)
                 getCachedConfig()?.let { cfg ->
@@ -288,12 +340,27 @@ class LanStreamServer(
                 if (line.isBlank()) continue
                 runCatching {
                     val json = JSONObject(line)
-                    if (json.optString("type") == "ping") {
-                        val t0 = json.optLong("ts", 0L)
-                        val pong = JSONObject().put("type", "pong").put("ts", t0).toString()
-                        client.sendPacket(PACKET_JSON, System.nanoTime() / 1000L, pong.toByteArray())
-                    } else {
-                        onRemoteCommand(json)
+                    val type = json.optString("type")
+                    val cmd = json.optString("cmd")
+                    when {
+                        type == "ping" || cmd == "ping" -> {
+                            val t0 = json.optLong("ts", json.optLong("t", 0L))
+                            val pong = JSONObject()
+                                .put("type", "pong")
+                                .put("ts", t0)
+                                .put("seq", frameSequence.get())
+                                .put("sendMs", latestSendLatencyMs.get())
+                                .toString()
+                            client.sendPacket(PACKET_JSON, System.nanoTime() / 1000L, pong.toByteArray())
+                        }
+                        type == "pong" -> {
+                            val t0 = json.optLong("ts", 0L)
+                            if (t0 > 0L) {
+                                val rtt = (System.currentTimeMillis() - t0).toInt().coerceIn(1, 5000)
+                                onRttUpdated(rtt)
+                            }
+                        }
+                        else -> onRemoteCommand(json)
                     }
                 }
             }
@@ -429,7 +496,7 @@ class LanStreamServer(
                     out.write(payload)
                     out.flush()
                     val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
-                    elapsedMs < 80L
+                    elapsedMs < 180L
                 } catch (_: Throwable) {
                     isDead = true
                     false

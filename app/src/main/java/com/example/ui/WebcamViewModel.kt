@@ -27,7 +27,9 @@ import com.example.model.ConnectionMode
 import com.example.model.DiscoveredPc
 import com.example.model.FpsOption
 import com.example.model.HardwareCodecInfo
+import com.example.model.OrientationMode
 import com.example.model.PerformanceProfile
+import com.example.model.QualityMode
 import com.example.model.ResolutionOption
 import com.example.model.StreamConnectionState
 import com.example.model.StreamTelemetry
@@ -69,6 +71,7 @@ data class MainUiState(
     val qrPayload: String = "",
     val hasCameraPermission: Boolean = false,
     val hasAudioPermission: Boolean = false,
+    val wakePulseTimestamp: Long = 0L,
     val toastMessage: String? = null,
 )
 
@@ -90,6 +93,7 @@ class WebcamViewModel(application: Application) : AndroidViewModel(application) 
     private val latestEncodeMs = AtomicLong(0)
     private var streamStartTimeMs = 0L
     private var lastMjpegSentNs = 0L
+    private var adaptiveJpegQuality = 78
     private var reconnectJob: Job? = null
     private var telemetryJob: Job? = null
     private var qrScanLocked = false
@@ -162,6 +166,13 @@ class WebcamViewModel(application: Application) : AndroidViewModel(application) 
                 connectToPc(pc.host, pc.port, pc.name)
             }
         },
+        onWakeRequested = { host, port, name ->
+            if (_uiState.value.settings.remoteWakeEnabled) {
+                viewModelScope.launch(Dispatchers.Main) {
+                    handleWakeRequest(host, port, name)
+                }
+            }
+        },
     )
 
     private val audioEngine = AudioCaptureEngine(
@@ -207,9 +218,14 @@ class WebcamViewModel(application: Application) : AndroidViewModel(application) 
                                 resolution = stored.resolution,
                                 fps = stored.fps,
                                 profile = stored.profile,
+                                qualityMode = stored.qualityMode,
+                                orientationMode = stored.orientationMode,
                             )
                         } else {
-                            state.camera
+                            state.camera.copy(
+                                qualityMode = stored.qualityMode,
+                                orientationMode = stored.orientationMode,
+                            )
                         },
                         qrPayload = updatedQr,
                     )
@@ -402,35 +418,33 @@ class WebcamViewModel(application: Application) : AndroidViewModel(application) 
 
             if (!state.isLive || state.camera.privacyShutter) return
 
-            val needH264 = streamServer.hasH264Clients || true // keep encoder warm for instant join
-            val needMjpeg = streamServer.hasMjpegClients
             val ptsUs = image.imageInfo.timestamp / 1000L
+            val highRes = image.width >= 1920
+            val runH264 = !highRes && state.camera.qualityMode != QualityMode.LOW_LATENCY && streamServer.hasH264Clients
 
-            if (needH264) {
+            if (runH264) {
                 val i420 = yuvConverter.toI420(image)
-                val queued = videoEncoder.queueYuv420Frame(i420, ptsUs)
-                totalFramesCounter.incrementAndGet()
-                if (queued) {
-                    framesThisSecond.incrementAndGet()
-                } else {
-                    droppedFramesCounter.incrementAndGet()
-                }
+                videoEncoder.queueYuv420Frame(i420, ptsUs)
             }
 
-            val needJpeg = streamServer.hasMjpegClients || streamServer.hasH264Clients
-            if (needJpeg) {
-                val nowNs = System.nanoTime()
-                val minIntervalNs = (1_000_000_000L / state.camera.fps.fps.coerceIn(15, 30))
-                if (nowNs - lastMjpegSentNs >= minIntervalNs) {
-                    lastMjpegSentNs = nowNs
-                    yuvConverter.toJpeg(image, quality = 70)?.let { jpeg ->
-                        if (streamServer.hasH264Clients) {
-                            streamServer.broadcastJpegFrame(jpeg, ptsUs)
-                        }
-                        if (streamServer.hasMjpegClients) {
-                            streamServer.broadcastMjpegFrame(jpeg)
-                        }
+            // Conflated zero-drift HD JPEG path (consumed directly by Tauri PC DirectShow & /video MJPEG)
+            val nowNs = System.nanoTime()
+            val targetFps = state.camera.fps.fps.coerceIn(15, 60)
+            val minIntervalNs = 1_000_000_000L / targetFps
+            if (nowNs - lastMjpegSentNs >= minIntervalNs) {
+                lastMjpegSentNs = nowNs
+                totalFramesCounter.incrementAndGet()
+                val quality = adaptiveJpegQuality
+                if (streamServer.hasH264Clients || streamServer.hasMjpegClients) {
+                    val jpeg = yuvConverter.toJpeg(image, quality = quality)
+                    if (jpeg != null) {
+                        streamServer.broadcastJpegFrame(jpeg, ptsUs)
+                        framesThisSecond.incrementAndGet()
+                    } else {
+                        droppedFramesCounter.incrementAndGet()
                     }
+                } else {
+                    framesThisSecond.incrementAndGet()
                 }
             }
         } catch (_: Throwable) {
@@ -627,6 +641,44 @@ class WebcamViewModel(application: Application) : AndroidViewModel(application) 
         if (_uiState.value.isLive) restartEncoder()
     }
 
+    fun setQualityMode(mode: QualityMode) {
+        adaptiveJpegQuality = mode.baseJpegQuality
+        viewModelScope.launch { prefs.updateQualityMode(mode) }
+        _uiState.update {
+            it.copy(
+                camera = it.camera.copy(qualityMode = mode),
+                telemetry = it.telemetry.copy(adaptiveQuality = adaptiveJpegQuality),
+            )
+        }
+    }
+
+    fun setOrientationMode(mode: OrientationMode) {
+        viewModelScope.launch { prefs.updateOrientationMode(mode) }
+        _uiState.update { it.copy(camera = it.camera.copy(orientationMode = mode)) }
+        showToast("Orientation: ${mode.label}")
+    }
+
+    fun cycleOrientationMode() {
+        val entries = OrientationMode.entries
+        val nextIdx = (entries.indexOf(_uiState.value.camera.orientationMode) + 1) % entries.size
+        setOrientationMode(entries[nextIdx])
+    }
+
+    fun updateRemoteWakeEnabled(enabled: Boolean) {
+        viewModelScope.launch { prefs.updateRemoteWakeEnabled(enabled) }
+    }
+
+    private fun handleWakeRequest(host: String, port: Int, pcName: String) {
+        _uiState.update { it.copy(wakePulseTimestamp = System.currentTimeMillis()) }
+        if (!_uiState.value.isLive && _uiState.value.hasCameraPermission) {
+            startStreaming()
+        }
+        if (host.isNotBlank() && !streamServer.isOutboundConnectedTo(host, port)) {
+            connectToPc(host, port, pcName)
+        }
+        showToast("Wake-Up signal received from $pcName")
+    }
+
     fun setPerformanceProfile(profile: PerformanceProfile) {
         viewModelScope.launch { prefs.updateProfile(profile) }
         val targetFps = if (profile == PerformanceProfile.HIGH_QUALITY && !_uiState.value.camera.supports60Fps) {
@@ -797,6 +849,39 @@ class WebcamViewModel(application: Application) : AndroidViewModel(application) 
                 "set_mirror" -> _uiState.update {
                     it.copy(camera = it.camera.copy(mirror = json.optBoolean("value", false)))
                 }
+                "set_resolution" -> {
+                    val w = json.optInt("width", 1280)
+                    val opt = ResolutionOption.entries.minByOrNull { kotlin.math.abs(it.width - w) }
+                    if (opt != null) {
+                        setResolution(opt)
+                        showToast("PC switched resolution → ${opt.shortLabel}")
+                    }
+                }
+                "set_fps" -> {
+                    val f = json.optInt("fps", 30)
+                    val opt = FpsOption.entries.minByOrNull { kotlin.math.abs(it.fps - f) }
+                    if (opt != null) setFps(opt)
+                }
+                "set_quality" -> {
+                    when (json.optString("mode").lowercase()) {
+                        "ultra", "ultra_hd" -> setQualityMode(QualityMode.ULTRA_HD)
+                        "smooth", "low_latency" -> setQualityMode(QualityMode.LOW_LATENCY)
+                        else -> setQualityMode(QualityMode.AUTO)
+                    }
+                }
+                "set_orientation" -> {
+                    when (json.optString("mode").lowercase()) {
+                        "landscape" -> setOrientationMode(OrientationMode.LANDSCAPE)
+                        "portrait" -> setOrientationMode(OrientationMode.PORTRAIT)
+                        else -> setOrientationMode(OrientationMode.AUTO)
+                    }
+                }
+                "wake" -> {
+                    _uiState.update { it.copy(wakePulseTimestamp = System.currentTimeMillis()) }
+                    if (!_uiState.value.isLive && _uiState.value.hasCameraPermission) {
+                        startStreaming()
+                    }
+                }
                 "disconnect" -> disconnectFromPc()
             }
         }
@@ -821,7 +906,23 @@ class WebcamViewModel(application: Application) : AndroidViewModel(application) 
                     0L
                 }
 
-                // Gently recover bitrate when adaptive bitrate is enabled and stream is healthy
+                // Smart ABR JPEG quality tuning from real TCP send latency (zero freeze + sharp HD)
+                val sendMs = streamServer.lastSendLatencyMs.toInt()
+                val qMode = _uiState.value.camera.qualityMode
+                if (_uiState.value.isLive) {
+                    val (minQ, maxQ) = when (qMode) {
+                        QualityMode.ULTRA_HD -> 78 to 94
+                        QualityMode.LOW_LATENCY -> 50 to 72
+                        QualityMode.AUTO -> 58 to 90
+                    }
+                    adaptiveJpegQuality = when {
+                        sendMs > 30 -> (adaptiveJpegQuality - 5).coerceIn(minQ, maxQ)
+                        sendMs in 1..14 && snap.wifiRssiDbm >= -68 -> (adaptiveJpegQuality + 3).coerceIn(minQ, maxQ)
+                        else -> adaptiveJpegQuality.coerceIn(minQ, maxQ)
+                    }
+                }
+
+                // Gently recover H.264 bitrate when adaptive bitrate is enabled and stream is healthy
                 if (_uiState.value.isLive && _uiState.value.settings.adaptiveBitrate) {
                     val profileTarget = _uiState.value.camera.profile.bitrateKbps
                     val currentTarget = videoEncoder.currentBitrateKbps
@@ -842,6 +943,9 @@ class WebcamViewModel(application: Application) : AndroidViewModel(application) 
                             actualBitrateKbps = kbps,
                             targetBitrateKbps = videoEncoder.currentBitrateKbps,
                             encodeTimeMs = encMs,
+                            syncDriftMs = sendMs,
+                            adaptiveQuality = adaptiveJpegQuality,
+                            wakeLockActive = WebcamForegroundService.isWakeLockHeld,
                             droppedFrames = dropped,
                             totalFrames = total,
                             sessionDurationSec = durationSec,
@@ -869,7 +973,7 @@ class WebcamViewModel(application: Application) : AndroidViewModel(application) 
         val s = _uiState.value
         return JSONObject()
             .put("app", "gendev-webcam")
-            .put("version", "1.0.0")
+            .put("version", com.example.BuildConfig.VERSION_NAME)
             .put("deviceName", s.settings.deviceName)
             .put("slot", s.settings.cameraSlot)
             .put("virtualCameraName", "Gendev Webcam ${s.settings.cameraSlot}")
@@ -885,6 +989,11 @@ class WebcamViewModel(application: Application) : AndroidViewModel(application) 
             .put("tcpPort", LanStreamServer.H264_TCP_PORT)
             .put("httpPort", LanStreamServer.HTTP_MJPEG_PORT)
             .put("codec", s.codecInfo.codecName)
+            .put("qualityMode", s.camera.qualityMode.name)
+            .put("jpegQuality", s.telemetry.adaptiveQuality)
+            .put("orientation", s.camera.orientationMode.name)
+            .put("wakeActive", WebcamForegroundService.isWakeLockHeld)
+            .put("frameSeq", streamServer.currentFrameSequence)
             .put("requiresPassword", s.settings.pairingPassword.isNotBlank())
     }
 

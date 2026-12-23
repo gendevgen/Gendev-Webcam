@@ -2,6 +2,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use image::imageops::FilterType;
 use image::ImageFormat;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -395,6 +396,17 @@ fn add_bytes_only(state: &AppState, slot: usize, byte_len: usize) {
 }
 
 fn apply_telemetry_json(state: &AppState, slot: usize, root: &Value) {
+    if root.get("type").and_then(Value::as_str) == Some("pong") {
+        if let Some(ts) = root.get("ts").and_then(Value::as_u64) {
+            if ts > 0 {
+                let rtt = now_ms().saturating_sub(ts).clamp(1, 5000) as u32;
+                if let Ok(mut sess) = state.sessions.lock() {
+                    sess[slot - 1].rtt_ms = rtt;
+                }
+            }
+        }
+        return;
+    }
     if let Ok(mut sess) = state.sessions.lock() {
         let s = &mut sess[slot - 1];
         if let Some(dn) = root.get("deviceName").and_then(Value::as_str) {
@@ -414,6 +426,15 @@ fn apply_telemetry_json(state: &AppState, slot: usize, root: &Value) {
         }
         if let Some(ae) = root.get("audioEnabled").and_then(Value::as_bool) {
             s.audio_enabled = ae;
+        }
+        if let Some(q) = root.get("jpegQuality").and_then(Value::as_i64) {
+            s.jpeg_quality = q as i32;
+        }
+        if let Some(ori) = root.get("orientation").and_then(Value::as_str) {
+            s.orientation = ori.to_string();
+        }
+        if let Some(wk) = root.get("wakeActive").and_then(Value::as_bool) {
+            s.wake_active = wk;
         }
     }
 }
@@ -456,11 +477,16 @@ fn publish_jpeg_frame(state: &Arc<AppState>, slot: usize, jpeg: Vec<u8>, wire_by
         }
     }
 
-    // 3. Decode JPEG -> BGRA32 off the async I/O thread and push to DirectShow shared memory
+    // 3. Decode JPEG -> BGRA32 off the async I/O thread (smart resize for 2K/4K -> 1080p VCam)
     let vcam = Arc::clone(&state.vcam);
     tokio::task::spawn_blocking(move || {
-        let Ok(img) = image::load_from_memory_with_format(&jpeg, ImageFormat::Jpeg) else {
+        let Ok(decoded) = image::load_from_memory_with_format(&jpeg, ImageFormat::Jpeg) else {
             return;
+        };
+        let img = if decoded.width() > 1920 || decoded.height() > 1080 {
+            decoded.resize(1920, 1080, FilterType::Triangle)
+        } else {
+            decoded
         };
         let rgba = img.to_rgba8();
         let w = rgba.width().min(1920);

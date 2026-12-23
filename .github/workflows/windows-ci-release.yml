@@ -18,6 +18,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -64,6 +66,34 @@ jobs:
           Copy-Item "virtual-camera\Register-VirtualCameras.ps1" "$resDir\Register-VirtualCameras.ps1" -Force
           Copy-Item "virtual-camera\Uninstall-VirtualCameras.ps1" "$resDir\Uninstall-VirtualCameras.ps1" -Force
 
+      - name: Compute auto-increment version & stamp Tauri metadata
+        shell: pwsh
+        run: |
+          $commitCount = (git rev-list --count HEAD).Trim()
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $tag = "${{ github.ref_name }}"
+            $ver = $tag.TrimStart("v")
+          } else {
+            $ver = "1.0.$commitCount"
+            $tag = "v$ver"
+          }
+          "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          # Stamp version in tauri.conf.json
+          $confPath = "windows-tauri\src-tauri\tauri.conf.json"
+          $conf = Get-Content $confPath -Raw | ConvertFrom-Json
+          $conf.version = $ver
+          $conf | ConvertTo-Json -Depth 10 | Set-Content $confPath -Encoding utf8
+
+          # Stamp version in Cargo.toml (package section only)
+          $cargoPath = "windows-tauri\src-tauri\Cargo.toml"
+          $cargo = Get-Content $cargoPath -Raw
+          $cargo = [regex]::Replace($cargo, '(?m)^version\s*=\s*"[^"]+"', "version = `"$ver`"", 1)
+          Set-Content $cargoPath $cargo -Encoding utf8
+
+          Write-Host "Building Windows Tauri v$ver (tag $tag)"
+
       - name: Generate Tauri Windows icons
         working-directory: windows-tauri
         shell: pwsh
@@ -78,34 +108,36 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          $ver = $env:APP_VERSION
           $nsisDir = "windows-tauri\src-tauri\target\release\bundle\nsis"
           $built = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
           if ($null -eq $built) {
             throw "NSIS installer (*-setup.exe) not found in $nsisDir"
           }
 
-          $exe = "release-artifacts\GendevWebcam-Setup-v1.0.0.exe"
+          $exeName = "GendevWebcam-Setup-v$ver.exe"
+          $exe = "release-artifacts\$exeName"
           Copy-Item $built.FullName $exe -Force
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  GendevWebcam-Setup-v1.0.0.exe" | Out-File -Encoding ascii "$exe.sha256"
+          "$hash  $exeName" | Out-File -Encoding ascii "$exe.sha256"
 
           Get-ChildItem release-artifacts | Format-Table Name, Length
 
       - name: Upload Windows Installer Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: gendev-webcam-windows-setup-v1.0.0
+          name: gendev-webcam-windows-setup-v${{ env.APP_VERSION }}
           path: |
-            release-artifacts\GendevWebcam-Setup-v1.0.0.exe
-            release-artifacts\GendevWebcam-Setup-v1.0.0.exe.sha256
+            release-artifacts/*.exe
+            release-artifacts/*.sha256
 
       - name: Publish Windows Setup Installer (.exe) to GitHub Releases
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.0.0' }}
-          name: Gendev Webcam v1.0.0
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Gendev Webcam ${{ env.RELEASE_TAG }}
           generate_release_notes: true
           files: |
-            release-artifacts\GendevWebcam-Setup-v1.0.0.exe
-            release-artifacts\GendevWebcam-Setup-v1.0.0.exe.sha256
+            release-artifacts/*.exe
+            release-artifacts/*.sha256

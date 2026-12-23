@@ -1,8 +1,11 @@
 package com.example.ui.screens
 
+import android.util.Size
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
@@ -42,11 +45,13 @@ import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.RotateRight
+import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideocamOff
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -85,7 +90,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import com.example.engine.LanStreamServer
 import com.example.model.FpsOption
+import com.example.model.OrientationMode
 import com.example.model.PerformanceProfile
+import com.example.model.QualityMode
 import com.example.model.ResolutionOption
 import com.example.ui.MainUiState
 import com.example.ui.WebcamViewModel
@@ -131,6 +138,7 @@ fun CameraScreen(
             LaunchedEffect(
                 state.camera.isFrontCamera,
                 state.camera.resolution,
+                state.camera.orientationMode,
                 state.hasCameraPermission,
             ) {
                 val future = ProcessCameraProvider.getInstance(context)
@@ -144,11 +152,30 @@ fun CameraScreen(
                                 CameraSelector.DEFAULT_BACK_CAMERA
                             }
 
-                            val preview = Preview.Builder().build().also {
-                                it.surfaceProvider = previewView.surfaceProvider
+                            val res = state.camera.resolution
+                            val targetSize = if (state.camera.orientationMode == OrientationMode.PORTRAIT) {
+                                Size(res.height, res.width)
+                            } else {
+                                Size(res.width, res.height)
                             }
+                            val resSelector = ResolutionSelector.Builder()
+                                .setResolutionStrategy(
+                                    ResolutionStrategy(
+                                        targetSize,
+                                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER,
+                                    ),
+                                )
+                                .build()
+
+                            val preview = Preview.Builder()
+                                .setResolutionSelector(resSelector)
+                                .build()
+                                .also {
+                                    it.surfaceProvider = previewView.surfaceProvider
+                                }
 
                             val analysis = ImageAnalysis.Builder()
+                                .setResolutionSelector(resSelector)
                                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                                 .build()
@@ -356,6 +383,13 @@ fun CameraScreen(
                             onClick = { viewModel.switchLens() },
                         )
                         HudIconAction(
+                            icon = Icons.Rounded.ScreenRotation,
+                            contentDescription = "Orientation: ${state.camera.orientationMode.label}",
+                            active = state.camera.orientationMode != OrientationMode.AUTO,
+                            testTag = "orientation_button",
+                            onClick = { viewModel.cycleOrientationMode() },
+                        )
+                        HudIconAction(
                             icon = Icons.Rounded.Fullscreen,
                             contentDescription = stringResource(R.string.action_fullscreen),
                             testTag = "fullscreen_button",
@@ -371,7 +405,7 @@ fun CameraScreen(
                 ) {
                     HudMetricPill(
                         label = "RES",
-                        value = "${state.camera.resolution.shortLabel}·${state.camera.fps.fps}",
+                        value = "${state.camera.resolution.shortLabel}·${state.camera.orientationMode.shortLabel}",
                         accent = Color(0xFFF1F5F9),
                     )
                     HudMetricPill(
@@ -380,10 +414,17 @@ fun CameraScreen(
                         accent = if (state.isLive) MaterialTheme.colorScheme.secondary else Color(0xFF94A3B8),
                     )
                     HudMetricPill(
-                        label = "NET",
-                        value = if (state.telemetry.rttMs > 0) "${state.telemetry.rttMs}ms" else state.telemetry.localIp.substringAfterLast("."),
+                        label = "Q",
+                        value = "${state.telemetry.adaptiveQuality}",
                         accent = MaterialTheme.colorScheme.primary,
                     )
+                    if (state.telemetry.wakeLockActive) {
+                        HudMetricPill(
+                            label = "WAKE",
+                            value = "ON",
+                            accent = MaterialTheme.colorScheme.secondary,
+                        )
+                    }
                     Spacer(Modifier.weight(1f))
                     HudMetricPill(
                         label = "BAT",
@@ -660,6 +701,36 @@ private fun CameraControlsSheetContent(
             }
         }
 
+        Text("Orientation (Landscape / Portrait)", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OrientationMode.entries.forEach { ori ->
+                FilterChip(
+                    selected = state.camera.orientationMode == ori,
+                    onClick = { viewModel.setOrientationMode(ori) },
+                    label = { Text(ori.label) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedLabelColor = MaterialTheme.colorScheme.primary,
+                    ),
+                )
+            }
+        }
+
+        Text("Live Sync Quality", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            QualityMode.entries.forEach { mode ->
+                FilterChip(
+                    selected = state.camera.qualityMode == mode,
+                    onClick = { viewModel.setQualityMode(mode) },
+                    label = { Text(mode.label) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedLabelColor = MaterialTheme.colorScheme.primary,
+                    ),
+                )
+            }
+        }
+
         Text("Frame Rate", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FpsOption.entries.forEach { fps ->
@@ -741,6 +812,28 @@ private fun CameraControlsSheetContent(
                 value = state.camera.manualFocusDistance,
                 onValueChange = { viewModel.setManualFocus(it) },
                 valueRange = 0f..1f,
+            )
+        }
+
+        // Remote Wake-Up & Keep Awake
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Icon(Icons.Rounded.Bolt, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+                Column {
+                    Text("Wake-Up & Keep Awake", style = MaterialTheme.typography.titleMedium)
+                    Text("Prevent Wi-Fi sleep & allow PC remote wake", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            Switch(
+                checked = state.settings.remoteWakeEnabled,
+                onCheckedChange = {
+                    viewModel.updateRemoteWakeEnabled(it)
+                    viewModel.updateKeepScreenAwake(it)
+                },
             )
         }
 

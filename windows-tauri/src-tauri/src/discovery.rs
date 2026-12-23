@@ -135,3 +135,29 @@ pub async fn run_discovery_service(state: Arc<AppState>) {
         }
     }
 }
+
+/// Broadcasts a UDP Wake-Up packet on port 47470 so sleeping/standby phones start streaming immediately.
+pub async fn send_wake_udp(slot: usize) {
+    let Ok(socket) = UdpSocket::bind(("0.0.0.0", 0)).await else {
+        return;
+    };
+    let _ = socket.set_broadcast(true);
+    let pc_name = format!(
+        "{}-PC",
+        std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Gendev".into())
+    );
+    let payload = json!({
+        "app": "gendev-webcam",
+        "cmd": "wake",
+        "role": "pc",
+        "slot": slot,
+        "name": pc_name,
+        "tcpPort": TCP_PORT,
+        "httpPort": HTTP_PORT
+    })
+    .to_string();
+    let bytes = payload.as_bytes();
+    for ep in broadcast_targets() {
+        let _ = socket.send_to(bytes, ep).await;
+    }
+}

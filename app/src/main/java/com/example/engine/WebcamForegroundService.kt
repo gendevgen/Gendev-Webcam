@@ -8,8 +8,10 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
@@ -27,6 +29,10 @@ class WebcamForegroundService : Service() {
         const val EXTRA_TEXT = "extra_text"
 
         var onStopRequested: (() -> Unit)? = null
+
+        @Volatile
+        var isWakeLockHeld: Boolean = false
+            private set
 
         fun startOrUpdate(context: Context, title: String, text: String) {
             val intent = Intent(context, WebcamForegroundService::class.java).apply {
@@ -48,6 +54,9 @@ class WebcamForegroundService : Service() {
         }
     }
 
+    private var cpuWakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -58,6 +67,7 @@ class WebcamForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                releaseLocks()
                 onStopRequested?.invoke()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -65,6 +75,7 @@ class WebcamForegroundService : Service() {
             }
 
             else -> {
+                acquireLocks()
                 val title = intent?.getStringExtra(EXTRA_TITLE) ?: getString(R.string.app_name)
                 val text = intent?.getStringExtra(EXTRA_TEXT) ?: "Camera active on local network"
                 val notification = buildNotification(title, text)
@@ -85,6 +96,56 @@ class WebcamForegroundService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        releaseLocks()
+        super.onDestroy()
+    }
+
+    private fun acquireLocks() {
+        runCatching {
+            if (cpuWakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                cpuWakeLock = pm?.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "gendev:stream_cpu_wake",
+                )?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (cpuWakeLock?.isHeld == false) {
+                cpuWakeLock?.acquire(12L * 60L * 60L * 1000L) // 12h safety cap
+            }
+        }
+        runCatching {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm?.createWifiLock(mode, "gendev:stream_wifi_wake")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld == false) {
+                wifiLock?.acquire()
+            }
+        }
+        isWakeLockHeld = (cpuWakeLock?.isHeld == true) || (wifiLock?.isHeld == true)
+    }
+
+    private fun releaseLocks() {
+        runCatching {
+            if (cpuWakeLock?.isHeld == true) cpuWakeLock?.release()
+        }
+        runCatching {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        }
+        isWakeLockHeld = false
     }
 
     private fun buildNotification(title: String, text: String): Notification {

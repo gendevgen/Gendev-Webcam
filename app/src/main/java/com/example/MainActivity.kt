@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -51,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.model.AppTab
+import com.example.model.OrientationMode
 import com.example.ui.WebcamViewModel
 import com.example.ui.screens.AudioScreen
 import com.example.ui.screens.CameraScreen
@@ -71,11 +73,35 @@ class MainActivity : ComponentActivity() {
         setContent {
             val state by viewModel.uiState.collectAsStateWithLifecycle()
 
-            LaunchedEffect(state.settings.keepScreenAwake, state.isLive) {
-                if (state.settings.keepScreenAwake && state.isLive) {
+            LaunchedEffect(state.settings.keepScreenAwake) {
+                if (state.settings.keepScreenAwake) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 } else {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+
+            LaunchedEffect(state.camera.orientationMode) {
+                requestedOrientation = when (state.camera.orientationMode) {
+                    OrientationMode.LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    OrientationMode.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    OrientationMode.AUTO -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+                }
+            }
+
+            LaunchedEffect(state.wakePulseTimestamp) {
+                if (state.wakePulseTimestamp > 0L) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                        setTurnScreenOn(true)
+                        setShowWhenLocked(true)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        window.addFlags(
+                            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+                                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED,
+                        )
+                    }
                 }
             }
 

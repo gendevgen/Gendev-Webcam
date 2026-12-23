@@ -23,6 +23,7 @@ class LanDiscoveryManager(
     context: Context,
     private val onPcsUpdated: (List<DiscoveredPc>) -> Unit,
     private val onPcDiscovered: ((DiscoveredPc) -> Unit)? = null,
+    private val onWakeRequested: ((String, Int, String) -> Unit)? = null,
 ) {
     companion object {
         private const val TAG = "LanDiscovery"
@@ -166,6 +167,16 @@ class LanDiscoveryManager(
                     runCatching {
                         val json = JSONObject(msg)
                         if (json.optString("app") == "gendev-webcam" &&
+                            json.optString("cmd") == "wake"
+                        ) {
+                            val targetSlot = json.optInt("slot", beaconSlot)
+                            if (targetSlot == 0 || targetSlot == beaconSlot) {
+                                val pcPort = json.optInt("tcpPort", 47471)
+                                val pcName = json.optString("name", "Windows PC")
+                                onWakeRequested?.invoke(host, pcPort, pcName)
+                                sendBeacon(beaconDeviceName, beaconSlot)
+                            }
+                        } else if (json.optString("app") == "gendev-webcam" &&
                             json.optString("role") == "pc"
                         ) {
                             val id = "$host:${json.optInt("tcpPort", 47471)}"

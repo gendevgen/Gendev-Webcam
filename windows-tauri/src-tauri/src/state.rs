@@ -33,6 +33,9 @@ pub struct DeviceSession {
     pub is_front_camera: bool,
     pub audio_enabled: bool,
     pub has_frame: bool,
+    pub jpeg_quality: i32,
+    pub orientation: String,
+    pub wake_active: bool,
 }
 
 impl DeviceSession {
@@ -55,6 +58,9 @@ impl DeviceSession {
             is_front_camera: false,
             audio_enabled: false,
             has_frame: false,
+            jpeg_quality: 78,
+            orientation: "AUTO".into(),
+            wake_active: false,
         }
     }
 }

@@ -15,7 +15,8 @@ class YuvFrameConverter {
 
     private var reusableI420: ByteArray = ByteArray(0)
     private var reusableNv21: ByteArray = ByteArray(0)
-    private val jpegOut = ByteArrayOutputStream(64 * 1024)
+    private var reusableUVRow: ByteArray = ByteArray(0)
+    private val jpegOut = ByteArrayOutputStream(192 * 1024)
 
     fun toI420(image: ImageProxy): ByteArray {
         val width = image.width
@@ -54,11 +55,12 @@ class YuvFrameConverter {
         return reusableI420
     }
 
-    fun toJpeg(image: ImageProxy, quality: Int = 68): ByteArray? {
+    fun toJpeg(image: ImageProxy, quality: Int = 78): ByteArray? {
         return runCatching {
             val width = image.width
             val height = image.height
-            val nv21Size = width * height * 3 / 2
+            val ySize = width * height
+            val nv21Size = ySize + (ySize / 2)
             if (reusableNv21.size != nv21Size) {
                 reusableNv21 = ByteArray(nv21Size)
             }
@@ -69,28 +71,63 @@ class YuvFrameConverter {
 
             copyPlane(yPlane.buffer, yPlane.rowStride, yPlane.pixelStride, width, height, reusableNv21, 0)
 
-            // Interleave VU for NV21
-            val vBuf = vPlane.buffer
-            val uBuf = uPlane.buffer
+            val vBuf = vPlane.buffer.duplicate()
+            val uBuf = uPlane.buffer.duplicate()
             val uvHeight = height / 2
             val uvWidth = width / 2
-            var dst = width * height
-            for (row in 0 until uvHeight) {
-                val vRowStart = row * vPlane.rowStride
-                val uRowStart = row * uPlane.rowStride
-                for (col in 0 until uvWidth) {
-                    val vPos = vRowStart + col * vPlane.pixelStride
-                    val uPos = uRowStart + col * uPlane.pixelStride
-                    if (vPos < vBuf.limit() && uPos < uBuf.limit() && dst + 1 < nv21Size) {
-                        reusableNv21[dst++] = vBuf.get(vPos)
-                        reusableNv21[dst++] = uBuf.get(uPos)
+            val uvRowBytes = uvWidth * 2
+
+            // Fast bulk path when camera emits interleaved VU semi-planar NV21 (most Qualcomm/MediaTek/Exynos sensors)
+            if (vPlane.pixelStride == 2 && uPlane.pixelStride == 2 && vPlane.rowStride == uPlane.rowStride) {
+                if (vPlane.rowStride == uvRowBytes) {
+                    vBuf.position(0)
+                    val remaining = minOf(vBuf.remaining(), nv21Size - ySize)
+                    if (remaining > 0) {
+                        vBuf.get(reusableNv21, ySize, remaining)
+                    }
+                    // Ensure final U byte is populated if V plane omits the trailing byte
+                    val lastPos = nv21Size - 1
+                    val uLastIdx = (uvHeight - 1) * uPlane.rowStride + (uvWidth - 1) * 2
+                    if (uLastIdx < uBuf.limit() && remaining < nv21Size - ySize) {
+                        reusableNv21[lastPos] = uBuf.get(uLastIdx)
+                    }
+                } else {
+                    var dst = ySize
+                    val rowStride = vPlane.rowStride
+                    for (row in 0 until uvHeight) {
+                        val pos = row * rowStride
+                        val copyLen = minOf(uvRowBytes, vBuf.limit() - pos, nv21Size - dst)
+                        if (copyLen <= 0) break
+                        vBuf.position(pos)
+                        vBuf.get(reusableNv21, dst, copyLen)
+                        if (copyLen < uvRowBytes && dst + copyLen < nv21Size) {
+                            val uIdx = row * uPlane.rowStride + (uvWidth - 1) * 2
+                            if (uIdx < uBuf.limit()) reusableNv21[dst + copyLen] = uBuf.get(uIdx)
+                        }
+                        dst += uvRowBytes
+                    }
+                }
+            } else {
+                // Bulk-row fallback for planar YUV_420_888
+                if (reusableUVRow.size < uvWidth * 2) reusableUVRow = ByteArray(uvWidth * 2)
+                var dst = ySize
+                for (row in 0 until uvHeight) {
+                    val vRowStart = row * vPlane.rowStride
+                    val uRowStart = row * uPlane.rowStride
+                    for (col in 0 until uvWidth) {
+                        val vPos = vRowStart + col * vPlane.pixelStride
+                        val uPos = uRowStart + col * uPlane.pixelStride
+                        if (vPos < vBuf.limit() && uPos < uBuf.limit() && dst + 1 < nv21Size) {
+                            reusableNv21[dst++] = vBuf.get(vPos)
+                            reusableNv21[dst++] = uBuf.get(uPos)
+                        }
                     }
                 }
             }
 
             jpegOut.reset()
             val yuvImage = YuvImage(reusableNv21, ImageFormat.NV21, width, height, null)
-            yuvImage.compressToJpeg(Rect(0, 0, width, height), quality.coerceIn(35, 92), jpegOut)
+            yuvImage.compressToJpeg(Rect(0, 0, width, height), quality.coerceIn(45, 95), jpegOut)
             jpegOut.toByteArray()
         }.getOrNull()
     }

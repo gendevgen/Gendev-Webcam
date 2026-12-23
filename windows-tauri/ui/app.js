@@ -31,9 +31,18 @@
         <div class="card-foot">
           <span class="telemetry" data-role="telemetry">Waiting for phone connection</span>
           <div class="card-btns">
+            <select class="select select-xs" data-action="resolution" data-slot="${slot}" title="Remote HD Resolution">
+              <option value="854x480">480p</option>
+              <option value="1280x720" selected>720p HD</option>
+              <option value="1920x1080">1080p FHD</option>
+              <option value="2560x1440">1440p 2K</option>
+              <option value="3840x2160">4K UHD</option>
+            </select>
+            <button class="btn" data-action="orient" data-slot="${slot}" title="Toggle Auto / Landscape / Portrait">Auto</button>
+            <button class="btn btn-primary" data-action="wake" data-slot="${slot}" title="Send UDP/TCP Wake-Up">Wake</button>
             <button class="btn" data-action="flip" data-slot="${slot}">Flip</button>
             <button class="btn" data-action="reconnect" data-slot="${slot}">Reconnect</button>
-            <button class="btn btn-danger" data-action="disconnect" data-slot="${slot}">Disconnect</button>
+            <button class="btn btn-danger" data-action="disconnect" data-slot="${slot}">Stop</button>
           </div>
         </div>
       `;
@@ -46,9 +55,19 @@
         img: card.querySelector('[data-role="img"]'),
         endpoint: card.querySelector('[data-role="endpoint"]'),
         telemetry: card.querySelector('[data-role="telemetry"]'),
+        orientBtn: card.querySelector('[data-action="orient"]'),
+        orientMode: "AUTO",
         streamAttached: false,
       });
     }
+
+    grid.addEventListener("change", async (ev) => {
+      const sel = ev.target.closest('select[data-action="resolution"]');
+      if (!sel || !invoke) return;
+      const slot = Number(sel.dataset.slot);
+      const [w, h] = sel.value.split("x").map(Number);
+      await invoke("set_resolution", { slot, width: w, height: h });
+    });
 
     grid.addEventListener("click", async (ev) => {
       const btn = ev.target.closest("button[data-action]");
@@ -56,6 +75,14 @@
       const slot = Number(btn.dataset.slot);
       const action = btn.dataset.action;
       if (action === "flip") await invoke("flip_camera", { slot });
+      if (action === "wake") render(await invoke("wake_slot", { slot }));
+      if (action === "orient") {
+        const c = cards.get(slot);
+        const order = ["AUTO", "LANDSCAPE", "PORTRAIT"];
+        const next = order[(order.indexOf(c?.orientMode || "AUTO") + 1) % order.length];
+        if (c) c.orientMode = next;
+        await invoke("set_orientation", { slot, mode: next.toLowerCase() });
+      }
       if (action === "reconnect") await invoke("reconnect_slot", { slot });
       if (action === "disconnect") {
         const snap = await invoke("disconnect_slot", { slot });
@@ -93,14 +120,21 @@
         c.streamAttached = false;
       }
 
+      if (s.orientation) {
+        c.orientMode = s.orientation;
+        c.orientBtn.textContent =
+          s.orientation === "LANDSCAPE" ? "Land" : s.orientation === "PORTRAIT" ? "Port" : "Auto";
+      }
+
       c.endpoint.textContent = s.host
-        ? `${s.host}:${s.tcpPort} → ${s.virtualCameraName}`
+        ? `${s.host}:${s.tcpPort} → ${s.virtualCameraName}${s.wakeActive ? " • WAKE" : ""}`
         : `Listening on :47471 (Auto UDP :47470)`;
 
       if (s.isConnected || s.isLive) {
-        const bat = s.batteryPercent >= 0 ? ` • Bat ${s.batteryPercent}%` : "";
-        const rtt = s.rttMs > 0 ? ` • ${s.rttMs} ms` : "";
-        c.telemetry.textContent = `${s.resolution} • ${s.fps.toFixed(1)} FPS • ${s.bitrateKbps} kbps${rtt}${bat}`;
+        const bat = s.batteryPercent >= 0 ? ` • ${s.batteryPercent}%` : "";
+        const rtt = s.rttMs > 0 ? ` • ${s.rttMs}ms` : "";
+        const q = s.jpegQuality > 0 ? ` • Q${s.jpegQuality}` : "";
+        c.telemetry.textContent = `${s.resolution} • ${s.fps.toFixed(1)} FPS • ${s.bitrateKbps} kbps${q}${rtt}${bat}`;
       } else {
         c.telemetry.textContent = "Waiting for Android phone connection";
       }

@@ -99,6 +99,32 @@ fn disconnect_slot(state: State<'_, Arc<AppState>>, slot: usize) -> UiSnapshot {
 }
 
 #[tauri::command]
+fn wake_slot(state: State<'_, Arc<AppState>>, slot: usize) -> UiSnapshot {
+    let target = slot.clamp(1, 4);
+    state.send_command(target, r#"{"cmd":"wake"}"#);
+    tauri::async_runtime::spawn(discovery::send_wake_udp(target));
+    state.set_status(format!("Sent Wake-Up signal to Gendev Webcam {target}"));
+    state.snapshot()
+}
+
+#[tauri::command]
+fn set_resolution(state: State<'_, Arc<AppState>>, slot: usize, width: u32, height: u32) {
+    let cmd = format!(r#"{{"cmd":"set_resolution","width":{width},"height":{height}}}"#);
+    state.send_command(slot, &cmd);
+}
+
+#[tauri::command]
+fn set_orientation(state: State<'_, Arc<AppState>>, slot: usize, mode: String) {
+    let clean = match mode.to_lowercase().as_str() {
+        "landscape" => "landscape",
+        "portrait" => "portrait",
+        _ => "auto",
+    };
+    let cmd = format!(r#"{{"cmd":"set_orientation","mode":"{clean}"}}"#);
+    state.send_command(slot, &cmd);
+}
+
+#[tauri::command]
 fn register_virtual_cams(state: State<'_, Arc<AppState>>) -> UiSnapshot {
     let (_, msg) = VirtualCameraBridge::register_virtual_cameras();
     state.set_status(msg);
@@ -118,6 +144,7 @@ fn main() {
     let st_preview = Arc::clone(&app_state);
     let st_tcp = Arc::clone(&app_state);
     let st_disc = Arc::clone(&app_state);
+    let st_ping = Arc::clone(&app_state);
 
     tauri::Builder::default()
         .manage(app_state)
@@ -125,6 +152,16 @@ fn main() {
             tauri::async_runtime::spawn(preview_http::run_preview_http_server(st_preview));
             tauri::async_runtime::spawn(tcp_server::run_inbound_tcp_server(st_tcp));
             tauri::async_runtime::spawn(discovery::run_discovery_service(st_disc));
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    let ts = state::now_ms();
+                    let ping = format!(r#"{{"cmd":"ping","ts":{ts}}}"#);
+                    for slot in 1..=state::SLOT_COUNT {
+                        st_ping.send_command(slot, &ping);
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -134,6 +171,9 @@ fn main() {
             flip_camera,
             reconnect_slot,
             disconnect_slot,
+            wake_slot,
+            set_resolution,
+            set_orientation,
             register_virtual_cams,
             open_vcam_log
         ])

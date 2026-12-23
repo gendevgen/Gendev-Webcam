@@ -11,7 +11,9 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.CameraPreset
 import com.example.model.FpsOption
+import com.example.model.OrientationMode
 import com.example.model.PerformanceProfile
+import com.example.model.QualityMode
 import com.example.model.ResolutionOption
 import com.example.model.ThemePreference
 import com.example.model.TrustedPc
@@ -33,8 +35,11 @@ data class StoredSettings(
     val pairingPassword: String = "",
     val themePreference: ThemePreference = ThemePreference.DARK,
     val keepScreenAwake: Boolean = true,
+    val remoteWakeEnabled: Boolean = true,
     val autoReconnect: Boolean = true,
     val adaptiveBitrate: Boolean = true,
+    val qualityMode: QualityMode = QualityMode.AUTO,
+    val orientationMode: OrientationMode = OrientationMode.AUTO,
     val manualHost: String = "",
     val manualPort: Int = 47471,
     val trustedPcs: List<TrustedPc> = emptyList(),
@@ -57,8 +62,11 @@ class WebcamPreferences(private val context: Context) {
         val PAIRING_PASSWORD = stringPreferencesKey("pairing_password")
         val THEME = stringPreferencesKey("theme")
         val KEEP_AWAKE = booleanPreferencesKey("keep_awake")
+        val REMOTE_WAKE = booleanPreferencesKey("remote_wake")
         val AUTO_RECONNECT = booleanPreferencesKey("auto_reconnect")
         val ADAPTIVE_BITRATE = booleanPreferencesKey("adaptive_bitrate")
+        val QUALITY_MODE = stringPreferencesKey("quality_mode")
+        val ORIENTATION_MODE = stringPreferencesKey("orientation_mode")
         val MANUAL_HOST = stringPreferencesKey("manual_host")
         val MANUAL_PORT = intPreferencesKey("manual_port")
         val TRUSTED_PCS = stringPreferencesKey("trusted_pcs_json")
@@ -83,8 +91,15 @@ class WebcamPreferences(private val context: Context) {
                 ThemePreference.entries.firstOrNull { it.name == name }
             } ?: ThemePreference.DARK,
             keepScreenAwake = prefs[Keys.KEEP_AWAKE] ?: true,
+            remoteWakeEnabled = prefs[Keys.REMOTE_WAKE] ?: true,
             autoReconnect = prefs[Keys.AUTO_RECONNECT] ?: true,
             adaptiveBitrate = prefs[Keys.ADAPTIVE_BITRATE] ?: true,
+            qualityMode = prefs[Keys.QUALITY_MODE]?.let { name ->
+                QualityMode.entries.firstOrNull { it.name == name }
+            } ?: QualityMode.AUTO,
+            orientationMode = prefs[Keys.ORIENTATION_MODE]?.let { name ->
+                OrientationMode.entries.firstOrNull { it.name == name }
+            } ?: OrientationMode.AUTO,
             manualHost = prefs[Keys.MANUAL_HOST].orEmpty(),
             manualPort = prefs[Keys.MANUAL_PORT] ?: 47471,
             trustedPcs = decodeTrustedPcs(prefs[Keys.TRUSTED_PCS].orEmpty()),
@@ -128,12 +143,24 @@ class WebcamPreferences(private val context: Context) {
         context.webcamDataStore.edit { it[Keys.KEEP_AWAKE] = enabled }
     }
 
+    suspend fun updateRemoteWakeEnabled(enabled: Boolean) {
+        context.webcamDataStore.edit { it[Keys.REMOTE_WAKE] = enabled }
+    }
+
     suspend fun updateAutoReconnect(enabled: Boolean) {
         context.webcamDataStore.edit { it[Keys.AUTO_RECONNECT] = enabled }
     }
 
     suspend fun updateAdaptiveBitrate(enabled: Boolean) {
         context.webcamDataStore.edit { it[Keys.ADAPTIVE_BITRATE] = enabled }
+    }
+
+    suspend fun updateQualityMode(mode: QualityMode) {
+        context.webcamDataStore.edit { it[Keys.QUALITY_MODE] = mode.name }
+    }
+
+    suspend fun updateOrientationMode(mode: OrientationMode) {
+        context.webcamDataStore.edit { it[Keys.ORIENTATION_MODE] = mode.name }
     }
 
     suspend fun updateManualTarget(host: String, port: Int) {

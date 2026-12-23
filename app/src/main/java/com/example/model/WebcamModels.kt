@@ -20,9 +20,23 @@ enum class ResolutionOption(
     val shortLabel: String,
     val recommendedBitrateKbps: Int,
 ) {
-    SD_480P(640, 480, "640×480 (SD)", "480p", 1200),
-    HD_720P(1280, 720, "1280×720 (HD)", "720p", 2600),
-    FHD_1080P(1920, 1080, "1920×1080 (Full HD)", "1080p", 5500),
+    SD_480P(854, 480, "854×480 (SD)", "480p", 1200),
+    HD_720P(1280, 720, "1280×720 (HD)", "720p HD", 2800),
+    FHD_1080P(1920, 1080, "1920×1080 (Full HD)", "1080p FHD", 6000),
+    QHD_1440P(2560, 1440, "2560×1440 (2K QHD)", "1440p 2K", 10000),
+    UHD_4K(3840, 2160, "3840×2160 (4K UHD)", "4K UHD", 16000),
+}
+
+enum class QualityMode(val label: String, val description: String, val baseJpegQuality: Int) {
+    AUTO("Smart Sync", "Adaptive HD quality & zero-lag", 78),
+    ULTRA_HD("Ultra HD", "Maximum sharpness for Wi-Fi 5/6", 90),
+    LOW_LATENCY("Zero Lag", "Fastest real-time sync", 64),
+}
+
+enum class OrientationMode(val label: String, val shortLabel: String) {
+    AUTO("Auto", "Auto"),
+    LANDSCAPE("Landscape", "Land"),
+    PORTRAIT("Portrait", "Port"),
 }
 
 enum class FpsOption(val fps: Int, val label: String) {
@@ -54,10 +68,17 @@ enum class PerformanceProfile(
     ),
     HIGH_QUALITY(
         label = "High Quality",
-        description = "1080p • 30–60 FPS • Hardware H.264",
+        description = "1080p FHD • 30–60 FPS • Crisp HD",
         resolution = ResolutionOption.FHD_1080P,
-        fps = FpsOption.FPS_60,
+        fps = FpsOption.FPS_30,
         bitrateKbps = 6000,
+    ),
+    ULTRA_HD(
+        label = "Ultra 2K",
+        description = "1440p QHD • 30 FPS • Max detail",
+        resolution = ResolutionOption.QHD_1440P,
+        fps = FpsOption.FPS_30,
+        bitrateKbps = 10000,
     ),
 }
 
@@ -138,6 +159,8 @@ data class CameraControlState(
     val brightnessBoost: Float = 0f,
     val privacyShutter: Boolean = false,
     val supports60Fps: Boolean = false,
+    val qualityMode: QualityMode = QualityMode.AUTO,
+    val orientationMode: OrientationMode = OrientationMode.AUTO,
 )
 
 data class AudioControlState(
@@ -169,6 +192,9 @@ data class StreamTelemetry(
     val actualBitrateKbps: Int = 0,
     val encodeTimeMs: Float = 0f,
     val rttMs: Int = 0,
+    val syncDriftMs: Int = 0,
+    val adaptiveQuality: Int = 78,
+    val wakeLockActive: Boolean = false,
     val droppedFrames: Long = 0,
     val totalFrames: Long = 0,
     val packetLossPercent: Float = 0f,
