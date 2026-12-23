@@ -24,11 +24,17 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
-      - name: Build Virtual Camera DLL (CMake / MSVC x64)
+      - name: Build Virtual Camera DLL (x64)
         shell: pwsh
         run: |
-          cmake -S virtual-camera -B virtual-camera/build -A x64
-          cmake --build virtual-camera/build --config Release
+          cmake -S virtual-camera -B virtual-camera/build64 -A x64
+          cmake --build virtual-camera/build64 --config Release
+
+      - name: Build Virtual Camera DLL (x86 / Win32)
+        shell: pwsh
+        run: |
+          cmake -S virtual-camera -B virtual-camera/build32 -A Win32
+          cmake --build virtual-camera/build32 --config Release
 
       - name: Publish Gendev Webcam Desktop (win-x64)
         working-directory: windows-app
@@ -36,38 +42,33 @@ jobs:
           dotnet restore GendevWebcam.Windows.csproj
           dotnet publish GendevWebcam.Windows.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -o ..\dist\windows
 
-      - name: Bundle Virtual Camera DLL, 1-Click Installer, Signaling & Checksum
+      - name: Install Inno Setup 6
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist\windows\virtual-camera | Out-Null
-          New-Item -ItemType Directory -Force -Path dist\windows\signaling | Out-Null
-          Copy-Item virtual-camera\Register-VirtualCameras.ps1 dist\windows\virtual-camera\ -Force
-          Copy-Item virtual-camera\Uninstall-VirtualCameras.ps1 dist\windows\virtual-camera\ -Force
-          Copy-Item virtual-camera\build\Release\GendevVirtualCamera.dll dist\windows\virtual-camera\ -Force
-          Copy-Item signaling\* dist\windows\signaling\ -Recurse -Force
+          choco install innosetup -y --no-progress
 
-          @'
-          @echo off
-          echo === Gendev Webcam 1-Click Setup & Launch ===
-          powershell -ExecutionPolicy Bypass -File "%~dp0virtual-camera\Register-VirtualCameras.ps1" -Count 4
-          start "" "%~dp0GendevWebcam.exe"
-          '@ | Set-Content -Path dist\windows\Install-And-Run.bat -Encoding ascii
-
+      - name: Build Windows Setup Installer (.exe) & SHA-256
+        shell: pwsh
+        run: |
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
-          $zip = "release-artifacts\gendev-webcam-windows-v1.0.0-win-x64.zip"
-          Compress-Archive -Path dist\windows\* -DestinationPath $zip -Force
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  gendev-webcam-windows-v1.0.0-win-x64.zip" | Out-File -Encoding ascii "$zip.sha256"
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          & $iscc windows-app\installer\GendevWebcam.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Upload Windows Artifact
+          $exe = "release-artifacts\GendevWebcam-Setup-v1.0.0.exe"
+          if (!(Test-Path $exe)) { throw "Installer not found at $exe" }
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  GendevWebcam-Setup-v1.0.0.exe" | Out-File -Encoding ascii "$exe.sha256"
+
+      - name: Upload Windows Installer Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: gendev-webcam-windows-v1.0.0
+          name: gendev-webcam-windows-setup-v1.0.0
           path: |
-            release-artifacts\gendev-webcam-windows-v1.0.0-win-x64.zip
-            release-artifacts\gendev-webcam-windows-v1.0.0-win-x64.zip.sha256
+            release-artifacts\GendevWebcam-Setup-v1.0.0.exe
+            release-artifacts\GendevWebcam-Setup-v1.0.0.exe.sha256
 
-      - name: Publish Windows Release to GitHub Releases
+      - name: Publish Windows Setup Installer (.exe) to GitHub Releases
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
@@ -75,5 +76,5 @@ jobs:
           name: Gendev Webcam v1.0.0
           generate_release_notes: true
           files: |
-            release-artifacts\gendev-webcam-windows-v1.0.0-win-x64.zip
-            release-artifacts\gendev-webcam-windows-v1.0.0-win-x64.zip.sha256
+            release-artifacts\GendevWebcam-Setup-v1.0.0.exe
+            release-artifacts\GendevWebcam-Setup-v1.0.0.exe.sha256

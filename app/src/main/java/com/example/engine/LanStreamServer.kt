@@ -50,6 +50,7 @@ class LanStreamServer(
         const val PACKET_FRAME: Byte = 0x03
         const val PACKET_AUDIO: Byte = 0x04
         const val PACKET_JSON: Byte = 0x05
+        const val PACKET_JPEG: Byte = 0x06
     }
 
     private val running = AtomicBoolean(false)
@@ -107,7 +108,7 @@ class LanStreamServer(
                 val socket = Socket()
                 socket.tcpNoDelay = true
                 socket.sendBufferSize = 256 * 1024
-                socket.connect(InetSocketAddress(host, port), 3500)
+                socket.connect(InetSocketAddress(host, port), 6000)
                 val rtt = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(1)
                 onRttUpdated(rtt)
 
@@ -122,7 +123,7 @@ class LanStreamServer(
                 Thread({ readClientControl(client) }, "GendevOutboundCtrl").start()
                 onResult(true, "Connected to $host:$port (${rtt}ms)")
             } catch (t: Throwable) {
-                onResult(false, t.message ?: "Unable to reach $host:$port")
+                onResult(false, "Cannot reach $host:$port — open GendevWebcam on PC and allow firewall (${t.message})")
             }
         }, "GendevOutboundConnect").start()
     }
@@ -148,6 +149,11 @@ class LanStreamServer(
     fun broadcastAudio(pcmData: ByteArray, timestampUs: Long) {
         if (!hasH264Clients) return
         broadcastFramed(PACKET_AUDIO, timestampUs, pcmData)
+    }
+
+    fun broadcastJpegFrame(jpegData: ByteArray, timestampUs: Long) {
+        if (!hasH264Clients) return
+        broadcastFramed(PACKET_JPEG, timestampUs, jpegData)
     }
 
     fun broadcastHello(helloJson: JSONObject) {

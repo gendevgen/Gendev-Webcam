@@ -32,6 +32,7 @@
 #include <thread>
 #include <mutex>
 #include <algorithm>
+#include <climits>
 #include <cstdarg>
 
 #pragma comment(lib, "strmiids.lib")
@@ -225,7 +226,8 @@ AM_MEDIA_TYPE* CreateMediaType(const FormatSpec& spec) {
     const DWORD sampleSize = CalcSampleSize(spec.width, spec.height, spec.fmt);
     pvi->rcSource = { 0, 0, static_cast<LONG>(spec.width), static_cast<LONG>(spec.height) };
     pvi->rcTarget = { 0, 0, static_cast<LONG>(spec.width), static_cast<LONG>(spec.height) };
-    pvi->dwBitRate = static_cast<DWORD>(static_cast<uint64_t>(sampleSize) * spec.fps * 8);
+    const uint64_t bitRate64 = static_cast<uint64_t>(sampleSize) * spec.fps * 8ULL;
+    pvi->dwBitRate = static_cast<DWORD>(std::min<uint64_t>(bitRate64, UINT32_MAX));
     pvi->AvgTimePerFrame = 10000000LL / static_cast<REFERENCE_TIME>(spec.fps);
 
     auto& bih = pvi->bmiHeader;
@@ -590,9 +592,18 @@ public:
     }
 
     void PrepareAllocator() {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (allocator_) {
-            allocator_->Commit();
+        IMemAllocator* pAlloc = nullptr;
+        {
+            std::lock_guard<std::recursive_mutex> lock(mu_);
+            pAlloc = allocator_;
+            if (pAlloc) pAlloc->AddRef();
+        }
+        if (pAlloc) {
+            HRESULT hr = pAlloc->Commit();
+            VCamLog("Slot %d PrepareAllocator Commit hr=0x%08lX", slot_, hr);
+            pAlloc->Release();
+        } else {
+            VCamLog("Slot %d PrepareAllocator skipped (no allocator)", slot_);
         }
     }
 
@@ -601,25 +612,54 @@ public:
         if (clock) {
             clock->AddRef();
         }
+        IMemAllocator* pAlloc = nullptr;
+        uint32_t w = 1280, h = 720, fps = 30;
+        PixFmt fmt = PixFmt::YUY2;
+        bool topDown = false;
         {
-            std::lock_guard<std::mutex> lock(mu_);
+            std::lock_guard<std::recursive_mutex> lock(mu_);
             if (streamClock_) streamClock_->Release();
             streamClock_ = clock;
-            if (allocator_) allocator_->Commit();
+            pAlloc = allocator_;
+            if (pAlloc) pAlloc->AddRef();
+            w = width_; h = height_; fps = fps_; fmt = pixFmt_; topDown = topDownRgb_;
+        }
+        if (pAlloc) {
+            HRESULT hr = pAlloc->Commit();
+            if (FAILED(hr)) {
+                VCamLog("Slot %d StartStreaming Commit hr=0x%08lX", slot_, hr);
+            }
+            pAlloc->Release();
         }
         if (running_.exchange(true)) return;
         VCamLog("Slot %d StartStreaming %ux%u@%u %s topDown=%d",
-                slot_, width_, height_, fps_, PixFmtName(pixFmt_), topDownRgb_ ? 1 : 0);
+                slot_, w, h, fps, PixFmtName(fmt), topDown ? 1 : 0);
         streamThread_ = std::thread([this]() { StreamLoop(); });
     }
 
     void StopStreaming() {
-        running_.store(false);
-        if (streamThread_.joinable()) streamThread_.join();
-        std::lock_guard<std::mutex> lock(mu_);
-        if (allocator_) allocator_->Decommit();
-        if (streamClock_) { streamClock_->Release(); streamClock_ = nullptr; }
-        VCamLog("Slot %d StopStreaming", slot_);
+        const bool wasRunning = running_.exchange(false);
+        // CRITICAL: Decommit allocator BEFORE join() so StreamLoop() wakes up if blocked in GetBuffer()
+        IMemAllocator* pAlloc = nullptr;
+        {
+            std::lock_guard<std::recursive_mutex> lock(mu_);
+            pAlloc = allocator_;
+            if (pAlloc) pAlloc->AddRef();
+        }
+        if (pAlloc) {
+            pAlloc->Decommit();
+            pAlloc->Release();
+        }
+        if (streamThread_.joinable() && streamThread_.get_id() != std::this_thread::get_id()) {
+            streamThread_.join();
+        }
+        {
+            std::lock_guard<std::recursive_mutex> lock(mu_);
+            if (streamClock_) { streamClock_->Release(); streamClock_ = nullptr; }
+        }
+        if (wasRunning) {
+            VCamLog("Slot %d StopStreaming", slot_);
+        }
     }
 
     // IUnknown
@@ -647,21 +687,28 @@ public:
         return static_cast<ULONG>(r);
     }
 
-    // IPin::Connect — tries requested type first, then iterates ALL supported formats for Zoom compatibility
+    // IPin::Connect — avoids holding lock across outbound COM calls to prevent Zoom re-entrancy deadlocks
     HRESULT STDMETHODCALLTYPE Connect(IPin* pReceivePin, const AM_MEDIA_TYPE* pmt) override {
         if (!pReceivePin) return E_POINTER;
-        std::lock_guard<std::mutex> lock(mu_);
-        if (connectedPin_) return VFW_E_ALREADY_CONNECTED;
+        FormatSpec curSpec{};
+        {
+            std::lock_guard<std::recursive_mutex> lock(mu_);
+            if (connectedPin_) return VFW_E_ALREADY_CONNECTED;
+            curSpec = { width_, height_, fps_, pixFmt_ };
+        }
 
         AM_MEDIA_TYPE* acceptedMt = nullptr;
 
-        if (pmt && pmt->majortype == MEDIATYPE_Video && pmt->formattype == FORMAT_VideoInfo && pmt->pbFormat) {
+        if (pmt && pmt->majortype == MEDIATYPE_Video &&
+            (pmt->formattype == FORMAT_VideoInfo || pmt->formattype == FORMAT_VideoInfo2) && pmt->pbFormat) {
             if (QueryAccept(pmt) == S_OK) {
                 AM_MEDIA_TYPE* tryMt = reinterpret_cast<AM_MEDIA_TYPE*>(CoTaskMemAlloc(sizeof(AM_MEDIA_TYPE)));
                 if (tryMt && SUCCEEDED(CopyMediaTypeData(tryMt, pmt))) {
                     HRESULT hr = pReceivePin->ReceiveConnection(this, tryMt);
                     if (SUCCEEDED(hr)) {
                         acceptedMt = tryMt;
+                        VCamLog("Slot %d Connected using requested %s media type",
+                                slot_, (pmt->formattype == FORMAT_VideoInfo2) ? "VideoInfo2" : "VideoInfo");
                     } else {
                         VCamLog("Slot %d ReceiveConnection rejected requested mt hr=0x%08lX", slot_, hr);
                         DeleteMediaTypeHeap(tryMt);
@@ -675,7 +722,6 @@ public:
         }
 
         if (!acceptedMt) {
-            // Try current preferred format first, then every supported format
             auto trySpec = [&](const FormatSpec& spec) -> bool {
                 AM_MEDIA_TYPE* tryMt = CreateMediaType(spec);
                 if (!tryMt) return false;
@@ -690,7 +736,6 @@ public:
                 return false;
             };
 
-            FormatSpec curSpec{ width_, height_, fps_, pixFmt_ };
             if (!trySpec(curSpec)) {
                 for (int i = 0; i < kFormatCount; ++i) {
                     if (trySpec(kSupportedFormats[i])) break;
@@ -703,27 +748,57 @@ public:
             return VFW_E_NO_ACCEPTABLE_TYPES;
         }
 
-        IMemInputPin* pMemIn = nullptr;
-        HRESULT hr = pReceivePin->QueryInterface(IID_IMemInputPin, reinterpret_cast<void**>(&pMemIn));
-        if (FAILED(hr) || !pMemIn) {
+        // Record connection immediately so re-entrant ConnectedTo()/ConnectionMediaType() calls succeed
+        {
+            std::lock_guard<std::recursive_mutex> lock(mu_);
+            if (connectedPin_) {
+                DeleteMediaTypeHeap(acceptedMt);
+                pReceivePin->Disconnect();
+                return VFW_E_ALREADY_CONNECTED;
+            }
+            ApplyFormatFromMediaType(acceptedMt);
+            FreeMediaTypeContents(currentMt_);
+            CopyMediaTypeData(&currentMt_, acceptedMt);
+            connectedPin_ = pReceivePin;
+            connectedPin_->AddRef();
+        }
+
+        auto rollbackConnection = [&]() {
+            {
+                std::lock_guard<std::recursive_mutex> lock(mu_);
+                if (connectedPin_ == pReceivePin) {
+                    connectedPin_->Release();
+                    connectedPin_ = nullptr;
+                }
+            }
             pReceivePin->Disconnect();
             DeleteMediaTypeHeap(acceptedMt);
-            VCamLog("Slot %d Receiver missing IMemInputPin hr=0x%08lX", slot_, hr);
+        };
+
+        IMemInputPin* pMemIn = nullptr;
+        HRESULT hr = pReceivePin->QueryInterface(IID_IMemInputPin, reinterpret_cast<void**>(&pMemIn));
+        VCamLog("Slot %d QueryInterface(IMemInputPin) hr=0x%08lX", slot_, hr);
+        if (FAILED(hr) || !pMemIn) {
+            rollbackConnection();
             return VFW_E_NO_TRANSPORT;
         }
 
         IMemAllocator* pAlloc = nullptr;
         hr = pMemIn->GetAllocator(&pAlloc);
+        bool usedFallbackAlloc = false;
         if (FAILED(hr) || !pAlloc) {
+            VCamLog("Slot %d Receiver GetAllocator hr=0x%08lX — creating CLSID_MemoryAllocator", slot_, hr);
             pAlloc = nullptr;
+            usedFallbackAlloc = true;
             hr = CoCreateInstance(CLSID_MemoryAllocator, nullptr, CLSCTX_INPROC_SERVER,
                                   IID_IMemAllocator, reinterpret_cast<void**>(&pAlloc));
+            VCamLog("Slot %d CoCreateInstance(MemoryAllocator) hr=0x%08lX", slot_, hr);
+        } else {
+            VCamLog("Slot %d Using receiver allocator", slot_);
         }
         if (FAILED(hr) || !pAlloc) {
             pMemIn->Release();
-            pReceivePin->Disconnect();
-            DeleteMediaTypeHeap(acceptedMt);
-            VCamLog("Slot %d Allocator create failed hr=0x%08lX", slot_, hr);
+            rollbackConnection();
             return E_FAIL;
         }
 
@@ -735,23 +810,52 @@ public:
         if (req.cbAlign < 1) req.cbAlign = 1;
 
         hr = pAlloc->SetProperties(&req, &actual);
-        if (FAILED(hr)) {
-            VCamLog("Slot %d Allocator SetProperties hr=0x%08lX (req=%ld)", slot_, hr, req.cbBuffer);
+        VCamLog("Slot %d SetProperties hr=0x%08lX req=(%ld,%ld,%ld) actual=(%ld,%ld,%ld)",
+                slot_, hr, req.cBuffers, req.cbBuffer, req.cbAlign,
+                actual.cBuffers, actual.cbBuffer, actual.cbAlign);
+
+        if (FAILED(hr) && !usedFallbackAlloc) {
+            pAlloc->Release();
+            pAlloc = nullptr;
+            hr = CoCreateInstance(CLSID_MemoryAllocator, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_IMemAllocator, reinterpret_cast<void**>(&pAlloc));
+            VCamLog("Slot %d Fallback CoCreateInstance(MemoryAllocator) hr=0x%08lX", slot_, hr);
+            if (SUCCEEDED(hr) && pAlloc) {
+                actual = {};
+                hr = pAlloc->SetProperties(&req, &actual);
+                VCamLog("Slot %d Fallback SetProperties hr=0x%08lX actual=(%ld,%ld,%ld)",
+                        slot_, hr, actual.cBuffers, actual.cbBuffer, actual.cbAlign);
+            }
         }
+        if (FAILED(hr) || !pAlloc) {
+            if (pAlloc) pAlloc->Release();
+            pMemIn->Release();
+            rollbackConnection();
+            return E_FAIL;
+        }
+
         hr = pMemIn->NotifyAllocator(pAlloc, FALSE);
+        VCamLog("Slot %d NotifyAllocator(readOnly=FALSE) hr=0x%08lX", slot_, hr);
         if (FAILED(hr)) {
-            VCamLog("Slot %d NotifyAllocator hr=0x%08lX", slot_, hr);
+            hr = pMemIn->NotifyAllocator(pAlloc, TRUE);
+            VCamLog("Slot %d NotifyAllocator(readOnly=TRUE) hr=0x%08lX", slot_, hr);
+            if (FAILED(hr)) {
+                pAlloc->Release();
+                pMemIn->Release();
+                rollbackConnection();
+                return hr;
+            }
         }
 
-        ApplyFormatFromMediaType(acceptedMt);
-        FreeMediaTypeContents(currentMt_);
-        CopyMediaTypeData(&currentMt_, acceptedMt);
         DeleteMediaTypeHeap(acceptedMt);
-
-        connectedPin_ = pReceivePin;
-        connectedPin_->AddRef();
-        memInputPin_ = pMemIn;
-        allocator_ = pAlloc;
+        {
+            std::lock_guard<std::recursive_mutex> lock(mu_);
+            if (memInputPin_) memInputPin_->Release();
+            if (allocator_) allocator_->Release();
+            memInputPin_ = pMemIn;
+            allocator_ = pAlloc;
+        }
+        VCamLog("Slot %d Connect returning S_OK", slot_);
         return S_OK;
     }
 
@@ -761,26 +865,27 @@ public:
 
     HRESULT STDMETHODCALLTYPE Disconnect() override {
         StopStreaming();
-        std::lock_guard<std::mutex> lock(mu_);
-        if (allocator_) {
-            allocator_->Decommit();
-            allocator_->Release();
-            allocator_ = nullptr;
+        IMemAllocator* pAlloc = nullptr;
+        IMemInputPin* pMemIn = nullptr;
+        IPin* pPin = nullptr;
+        {
+            std::lock_guard<std::recursive_mutex> lock(mu_);
+            pAlloc = allocator_; allocator_ = nullptr;
+            pMemIn = memInputPin_; memInputPin_ = nullptr;
+            pPin = connectedPin_; connectedPin_ = nullptr;
         }
-        if (memInputPin_) {
-            memInputPin_->Release();
-            memInputPin_ = nullptr;
+        if (pAlloc) {
+            pAlloc->Decommit();
+            pAlloc->Release();
         }
-        if (connectedPin_) {
-            connectedPin_->Release();
-            connectedPin_ = nullptr;
-        }
+        if (pMemIn) pMemIn->Release();
+        if (pPin) pPin->Release();
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE ConnectedTo(IPin** ppPin) override {
         if (!ppPin) return E_POINTER;
-        std::lock_guard<std::mutex> lock(mu_);
+        std::lock_guard<std::recursive_mutex> lock(mu_);
         if (!connectedPin_) return VFW_E_NOT_CONNECTED;
         *ppPin = connectedPin_;
         connectedPin_->AddRef();
@@ -789,7 +894,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE ConnectionMediaType(AM_MEDIA_TYPE* pmt) override {
         if (!pmt) return E_POINTER;
-        std::lock_guard<std::mutex> lock(mu_);
+        std::lock_guard<std::recursive_mutex> lock(mu_);
         if (!connectedPin_) return VFW_E_NOT_CONNECTED;
         return CopyMediaTypeData(pmt, &currentMt_);
     }
@@ -815,10 +920,16 @@ public:
         if (pmt->majortype != MEDIATYPE_Video) return S_FALSE;
         PixFmt fmt{};
         if (!ParseSubtype(pmt->subtype, fmt)) return S_FALSE;
-        if (pmt->formattype != FORMAT_VideoInfo || !pmt->pbFormat) return S_FALSE;
-        const auto* pvi = reinterpret_cast<const VIDEOINFOHEADER*>(pmt->pbFormat);
-        const LONG w = pvi->bmiHeader.biWidth;
-        const LONG h = std::abs(pvi->bmiHeader.biHeight);
+        const BITMAPINFOHEADER* bih = nullptr;
+        if (pmt->formattype == FORMAT_VideoInfo && pmt->pbFormat && pmt->cbFormat >= sizeof(VIDEOINFOHEADER)) {
+            bih = &reinterpret_cast<const VIDEOINFOHEADER*>(pmt->pbFormat)->bmiHeader;
+        } else if (pmt->formattype == FORMAT_VideoInfo2 && pmt->pbFormat && pmt->cbFormat >= sizeof(VIDEOINFOHEADER2)) {
+            bih = &reinterpret_cast<const VIDEOINFOHEADER2*>(pmt->pbFormat)->bmiHeader;
+        } else {
+            return S_FALSE;
+        }
+        const LONG w = bih->biWidth;
+        const LONG h = std::abs(bih->biHeight);
         if (w <= 0 || h <= 0 || w > static_cast<LONG>(kMaxWidth) || h > static_cast<LONG>(kMaxHeight))
             return S_FALSE;
         if ((fmt == PixFmt::YUY2 || fmt == PixFmt::NV12) && ((w & 1) || (h & 1)))
@@ -841,18 +952,22 @@ public:
     // IAMStreamConfig
     HRESULT STDMETHODCALLTYPE SetFormat(AM_MEDIA_TYPE* pmt) override {
         if (!pmt) return E_POINTER;
-        if (QueryAccept(pmt) != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
-        std::lock_guard<std::mutex> lock(mu_);
+        if (QueryAccept(pmt) != S_OK) {
+            VCamLog("Slot %d SetFormat rejected", slot_);
+            return VFW_E_TYPE_NOT_ACCEPTED;
+        }
+        std::lock_guard<std::recursive_mutex> lock(mu_);
         ApplyFormatFromMediaType(pmt);
         FreeMediaTypeContents(currentMt_);
         CopyMediaTypeData(&currentMt_, pmt);
-        VCamLog("Slot %d SetFormat %ux%u@%u %s", slot_, width_, height_, fps_, PixFmtName(pixFmt_));
+        VCamLog("Slot %d SetFormat %ux%u@%u %s topDown=%d",
+                slot_, width_, height_, fps_, PixFmtName(pixFmt_), topDownRgb_ ? 1 : 0);
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE GetFormat(AM_MEDIA_TYPE** ppmt) override {
         if (!ppmt) return E_POINTER;
-        std::lock_guard<std::mutex> lock(mu_);
+        std::lock_guard<std::recursive_mutex> lock(mu_);
         FormatSpec spec{ width_, height_, fps_, pixFmt_ };
         *ppmt = CreateMediaType(spec);
         return *ppmt ? S_OK : E_OUTOFMEMORY;
@@ -888,8 +1003,10 @@ public:
         caps->MinFrameInterval = 10000000LL / 60;
         caps->MaxFrameInterval = 10000000LL / 15;
         const DWORD frameBytes = CalcSampleSize(spec.width, spec.height, spec.fmt);
-        caps->MinBitsPerSecond = static_cast<LONG>(static_cast<uint64_t>(frameBytes) * 15 * 8);
-        caps->MaxBitsPerSecond = static_cast<LONG>(static_cast<uint64_t>(frameBytes) * 60 * 8);
+        const uint64_t minBps = static_cast<uint64_t>(frameBytes) * 15ULL * 8ULL;
+        const uint64_t maxBps = static_cast<uint64_t>(frameBytes) * 60ULL * 8ULL;
+        caps->MinBitsPerSecond = static_cast<LONG>(std::min<uint64_t>(minBps, static_cast<uint64_t>(LONG_MAX)));
+        caps->MaxBitsPerSecond = static_cast<LONG>(std::min<uint64_t>(maxBps, static_cast<uint64_t>(LONG_MAX)));
         return S_OK;
     }
 
@@ -948,14 +1065,24 @@ private:
         if (!pmt) return;
         PixFmt fmt{};
         if (ParseSubtype(pmt->subtype, fmt)) pixFmt_ = fmt;
-        if (pmt->formattype == FORMAT_VideoInfo && pmt->pbFormat) {
+        const BITMAPINFOHEADER* bih = nullptr;
+        REFERENCE_TIME avgTime = 0;
+        if (pmt->formattype == FORMAT_VideoInfo && pmt->pbFormat && pmt->cbFormat >= sizeof(VIDEOINFOHEADER)) {
             const auto* pvi = reinterpret_cast<const VIDEOINFOHEADER*>(pmt->pbFormat);
-            width_ = static_cast<uint32_t>(std::max<LONG>(16, pvi->bmiHeader.biWidth));
-            height_ = static_cast<uint32_t>(std::max<LONG>(16, std::abs(pvi->bmiHeader.biHeight)));
-            topDownRgb_ = (pvi->bmiHeader.biHeight < 0);
-            if (pvi->AvgTimePerFrame > 0) {
-                fps_ = static_cast<uint32_t>(std::clamp<REFERENCE_TIME>(10000000LL / pvi->AvgTimePerFrame, 10, 60));
-            }
+            bih = &pvi->bmiHeader;
+            avgTime = pvi->AvgTimePerFrame;
+        } else if (pmt->formattype == FORMAT_VideoInfo2 && pmt->pbFormat && pmt->cbFormat >= sizeof(VIDEOINFOHEADER2)) {
+            const auto* pvi2 = reinterpret_cast<const VIDEOINFOHEADER2*>(pmt->pbFormat);
+            bih = &pvi2->bmiHeader;
+            avgTime = pvi2->AvgTimePerFrame;
+        }
+        if (bih) {
+            width_ = static_cast<uint32_t>(std::max<LONG>(16, bih->biWidth));
+            height_ = static_cast<uint32_t>(std::max<LONG>(16, std::abs(bih->biHeight)));
+            topDownRgb_ = (bih->biHeight < 0);
+        }
+        if (avgTime > 0) {
+            fps_ = static_cast<uint32_t>(std::clamp<REFERENCE_TIME>(10000000LL / avgTime, 10, 60));
         }
     }
 
@@ -967,7 +1094,7 @@ private:
         PixFmt fmt = PixFmt::YUY2;
         bool topDownRgb = false;
         {
-            std::lock_guard<std::mutex> lock(mu_);
+            std::lock_guard<std::recursive_mutex> lock(mu_);
             pAlloc = allocator_;
             pMemIn = memInputPin_;
             pClock = streamClock_;
@@ -977,6 +1104,7 @@ private:
             w = width_; h = height_; fps = fps_; fmt = pixFmt_; topDownRgb = topDownRgb_;
         }
         if (!pAlloc || !pMemIn) {
+            VCamLog("Slot %d StreamLoop aborted (missing alloc/memIn)", slot_);
             if (pAlloc) pAlloc->Release();
             if (pMemIn) pMemIn->Release();
             if (pClock) pClock->Release();
@@ -1019,10 +1147,18 @@ private:
                 fallbackTime = end;
 
                 hr = pMemIn->Receive(pSample);
-                if (hr != S_OK && tick > 5) {
-                    VCamLog("Slot %d Receive returned hr=0x%08lX — stopping loop", slot_, hr);
-                    pSample->Release();
-                    break;
+                if (tick == 0) {
+                    VCamLog("Slot %d first frame pushed hr=0x%08lX bytes=%lu", slot_, hr, bytesNeeded);
+                } else if (tick == 30) {
+                    VCamLog("Slot %d reached 30 frames (last hr=0x%08lX)", slot_, hr);
+                }
+                if (hr != S_OK && (tick == 0 || tick > 5)) {
+                    VCamLog("Slot %d Receive returned hr=0x%08lX (tick=%llu)", slot_, hr,
+                            static_cast<unsigned long long>(tick));
+                    if (tick > 5) {
+                        pSample->Release();
+                        break;
+                    }
                 }
             }
             pSample->Release();
@@ -1040,7 +1176,7 @@ private:
     GendevCameraFilter* filter_;
     int slot_;
     SharedFrameReader reader_;
-    std::mutex mu_;
+    std::recursive_mutex mu_;
     IPin* connectedPin_ = nullptr;
     IMemInputPin* memInputPin_ = nullptr;
     IMemAllocator* allocator_ = nullptr;
@@ -1109,23 +1245,28 @@ public:
 
     // IMediaFilter
     HRESULT STDMETHODCALLTYPE Stop() override {
+        VCamLog("Slot %d Filter::Stop()", slot_);
         state_ = State_Stopped;
         if (pin_) pin_->StopStreaming();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE Pause() override {
+        VCamLog("Slot %d Filter::Pause()", slot_);
         state_ = State_Paused;
         if (pin_) pin_->PrepareAllocator();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE Run(REFERENCE_TIME tStart) override {
+        VCamLog("Slot %d Filter::Run(tStart=%lld)", slot_, static_cast<long long>(tStart));
         state_ = State_Running;
         IReferenceClock* c = nullptr;
         {
-            std::lock_guard<std::mutex> lock(mu_);
+            std::lock_guard<std::recursive_mutex> lock(mu_);
             c = clock_;
+            if (c) c->AddRef();
         }
         if (pin_) pin_->StartStreaming(tStart, c);
+        if (c) c->Release();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetState(DWORD, FILTER_STATE* State) override {
@@ -1135,7 +1276,7 @@ public:
         return (state_ == State_Paused) ? VFW_S_CANT_CUE : S_OK;
     }
     HRESULT STDMETHODCALLTYPE SetSyncSource(IReferenceClock* pClock) override {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::lock_guard<std::recursive_mutex> lock(mu_);
         if (clock_) clock_->Release();
         clock_ = pClock;
         if (clock_) clock_->AddRef();
@@ -1143,7 +1284,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE GetSyncSource(IReferenceClock** pClock) override {
         if (!pClock) return E_POINTER;
-        std::lock_guard<std::mutex> lock(mu_);
+        std::lock_guard<std::recursive_mutex> lock(mu_);
         *pClock = clock_;
         if (clock_) clock_->AddRef();
         return S_OK;
@@ -1167,13 +1308,14 @@ public:
     }
     HRESULT STDMETHODCALLTYPE QueryFilterInfo(FILTER_INFO* pInfo) override {
         if (!pInfo) return E_POINTER;
+        std::lock_guard<std::recursive_mutex> lock(mu_);
         wcscpy_s(pInfo->achName, 128, filterName_.c_str());
         pInfo->pGraph = graph_;
         if (graph_) graph_->AddRef();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE JoinFilterGraph(IFilterGraph* pGraph, LPCWSTR pName) override {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::lock_guard<std::recursive_mutex> lock(mu_);
         if (graph_) graph_->Release();
         graph_ = pGraph;
         if (graph_) graph_->AddRef();
@@ -1195,7 +1337,7 @@ private:
     int slot_;
     CLSID clsid_;
     FILTER_STATE state_;
-    std::mutex mu_;
+    std::recursive_mutex mu_;
     IFilterGraph* graph_ = nullptr;
     IReferenceClock* clock_ = nullptr;
     GendevCapturePin* pin_ = nullptr;

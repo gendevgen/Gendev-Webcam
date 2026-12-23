@@ -398,13 +398,19 @@ class WebcamViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
 
-            if (needMjpeg) {
+            val needJpeg = streamServer.hasMjpegClients || streamServer.hasH264Clients
+            if (needJpeg) {
                 val nowNs = System.nanoTime()
                 val minIntervalNs = (1_000_000_000L / state.camera.fps.fps.coerceIn(15, 30))
                 if (nowNs - lastMjpegSentNs >= minIntervalNs) {
                     lastMjpegSentNs = nowNs
-                    yuvConverter.toJpeg(image, quality = 78)?.let { jpeg ->
-                        streamServer.broadcastMjpegFrame(jpeg)
+                    yuvConverter.toJpeg(image, quality = 76)?.let { jpeg ->
+                        if (streamServer.hasH264Clients) {
+                            streamServer.broadcastJpegFrame(jpeg, ptsUs)
+                        }
+                        if (streamServer.hasMjpegClients) {
+                            streamServer.broadcastMjpegFrame(jpeg)
+                        }
                     }
                 }
             }

@@ -35,8 +35,11 @@ public sealed class VirtualCameraBridge : IDisposable
         var baseDir = AppContext.BaseDirectory;
         var candidates = new[]
         {
+            Path.Combine(baseDir, "virtual-camera", "GendevVirtualCamera64.dll"),
             Path.Combine(baseDir, "virtual-camera", "GendevVirtualCamera.dll"),
+            Path.Combine(baseDir, "GendevVirtualCamera64.dll"),
             Path.Combine(baseDir, "GendevVirtualCamera.dll"),
+            Path.Combine(baseDir, "virtual-camera", "build64", "Release", "GendevVirtualCamera.dll"),
             Path.Combine(baseDir, "virtual-camera", "build", "Release", "GendevVirtualCamera.dll")
         };
         return candidates.FirstOrDefault(File.Exists);
@@ -60,7 +63,7 @@ public sealed class VirtualCameraBridge : IDisposable
     {
         var dll = FindVirtualCameraDll();
         if (dll is null)
-            return (false, "GendevVirtualCamera.dll not found next to app. Download the official GitHub Release zip.");
+            return (false, "GendevVirtualCamera64.dll not found next to app. Run the official GendevWebcam-Setup installer (.exe).");
 
         try
         {

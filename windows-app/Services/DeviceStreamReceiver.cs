@@ -116,6 +116,11 @@ public sealed class DeviceStreamReceiver : IDisposable
                     {
                         framesWindow++;
                     }
+                    else if (pktType == 0x06) // Single-port JPEG frame over TCP 47471
+                    {
+                        framesWindow++;
+                        DecodeAndPublishFrame(payload);
+                    }
                     else if (pktType == 0x05)
                     {
                         HandleJsonPacket(payload);

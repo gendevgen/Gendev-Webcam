@@ -13,12 +13,13 @@ public partial class MainWindow : Window
     private readonly Dictionary<int, DeviceStreamReceiver> _receivers = new();
     private readonly VirtualCameraBridge _vcam = new();
     private readonly LanDiscoveryService _discovery = new();
+    private readonly PcTcpServer _tcpServer;
 
     public MainWindow()
     {
         InitializeComponent();
 
-        // Initialize 4 visible baseline slots (architecture supports 8+)
+        // Initialize 4 visible baseline slots (CLSIDs reserved for up to 8)
         for (int slot = 1; slot <= 4; slot++)
         {
             var session = new DeviceSession { Slot = slot };
@@ -26,6 +27,17 @@ public partial class MainWindow : Window
             _receivers[slot] = new DeviceStreamReceiver(session, _vcam, action => Dispatcher.Invoke(action));
         }
         CameraGrid.ItemsSource = _sessions;
+
+        // Start inbound TCP server on 0.0.0.0:47471 FIRST (iVCam-style: phones connect immediately!)
+        _tcpServer = new PcTcpServer(
+            _sessions,
+            _vcam,
+            action => Dispatcher.Invoke(action),
+            msg => Dispatcher.Invoke(() => StatusText.Text = msg));
+        _tcpServer.Start();
+
+        var ips = string.Join(" / ", PcTcpServer.GetLocalIpv4Addresses());
+        StatusText.Text = $"PC Ready — Enter IP {ips} (port 47471) on Android or wait for auto-discovery";
 
         _discovery.PhoneDiscovered += OnPhoneDiscovered;
         _discovery.Start(Environment.MachineName + "-PC", activeSlots: 0, maxSlots: 8);
@@ -47,7 +59,7 @@ public partial class MainWindow : Window
         }
         else
         {
-            DllStatusText.Text = "DLL not found — download official GitHub Release zip";
+            DllStatusText.Text = "DLL not found — install using GendevWebcam-Setup.exe";
         }
     }
 
@@ -64,8 +76,10 @@ public partial class MainWindow : Window
         {
             var slot = Math.Clamp(phone.Slot, 1, _sessions.Count);
             var session = _sessions[slot - 1];
-            bool hostChanged = session.Host != phone.Host || session.TcpPort != phone.TcpPort;
+            // If phone already pushed into our inbound TCP server, don't open a duplicate outbound socket
+            if (session.IsConnected && session.Host == phone.Host) return;
 
+            bool hostChanged = session.Host != phone.Host || session.TcpPort != phone.TcpPort;
             session.DeviceName = phone.Name;
             session.Host = phone.Host;
             session.TcpPort = phone.TcpPort;
@@ -98,7 +112,6 @@ public partial class MainWindow : Window
     {
         try
         {
-            // Forward BOTH control/H.264 port (47471) AND video frame port (47472) for USB mode
             foreach (var port in new[] { 47471, 47472 })
             {
                 Process.Start(new ProcessStartInfo("adb", $"forward tcp:{port} tcp:{port}")
@@ -123,8 +136,12 @@ public partial class MainWindow : Window
 
     private async void SwitchCamera_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is Button { Tag: int slot } && _receivers.TryGetValue(slot, out var r))
-            await r.SendCommandAsync(new { cmd = "switch_camera" });
+        if (sender is Button { Tag: int slot })
+        {
+            await _tcpServer.SendCommandToSlotAsync(slot, new { cmd = "switch_camera" });
+            if (_receivers.TryGetValue(slot, out var r))
+                await r.SendCommandAsync(new { cmd = "switch_camera" });
+        }
     }
 
     private void Reconnect_Click(object sender, RoutedEventArgs e)
@@ -135,12 +152,16 @@ public partial class MainWindow : Window
 
     private void Disconnect_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is Button { Tag: int slot } && _receivers.TryGetValue(slot, out var r))
-            r.Stop();
+        if (sender is Button { Tag: int slot })
+        {
+            _tcpServer.DisconnectSlot(slot);
+            if (_receivers.TryGetValue(slot, out var r)) r.Stop();
+        }
     }
 
     private void ShutdownServices()
     {
+        _tcpServer.Dispose();
         foreach (var r in _receivers.Values) r.Dispose();
         _discovery.Dispose();
         _vcam.Dispose();
