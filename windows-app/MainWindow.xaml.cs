@@ -29,7 +29,17 @@ public partial class MainWindow : Window
 
         _discovery.PhoneDiscovered += OnPhoneDiscovered;
         _discovery.Start(Environment.MachineName + "-PC", activeSlots: 0, maxSlots: 8);
+        DllStatusText.Text = VirtualCameraBridge.FindVirtualCameraDll() is not null
+            ? "GendevVirtualCamera.dll ready — click Auto-Register Cams once"
+            : "DLL not bundled — use GitHub Release zip for virtual cameras";
         Closed += (_, _) => ShutdownServices();
+    }
+
+    private void RegisterVirtualCams_Click(object sender, RoutedEventArgs e)
+    {
+        var (ok, message) = VirtualCameraBridge.TryRegisterVirtualCameras();
+        StatusText.Text = message;
+        DllStatusText.Text = ok ? "Gendev Webcam 1–4 registered" : "Registration incomplete";
     }
 
     private void OnPhoneDiscovered(DiscoveredPhone phone)

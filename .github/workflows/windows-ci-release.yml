@@ -24,19 +24,35 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
+      - name: Build Virtual Camera DLL (CMake / MSVC x64)
+        shell: pwsh
+        run: |
+          cmake -S virtual-camera -B virtual-camera/build -A x64
+          cmake --build virtual-camera/build --config Release
+
       - name: Publish Gendev Webcam Desktop (win-x64)
         working-directory: windows-app
         run: |
           dotnet restore GendevWebcam.Windows.csproj
           dotnet publish GendevWebcam.Windows.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -o ..\dist\windows
 
-      - name: Bundle Virtual Camera Scripts, Signaling & Checksum
+      - name: Bundle Virtual Camera DLL, 1-Click Installer, Signaling & Checksum
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist\windows\virtual-camera | Out-Null
           New-Item -ItemType Directory -Force -Path dist\windows\signaling | Out-Null
-          Copy-Item virtual-camera\* dist\windows\virtual-camera\ -Recurse -Force
+          Copy-Item virtual-camera\Register-VirtualCameras.ps1 dist\windows\virtual-camera\ -Force
+          Copy-Item virtual-camera\Uninstall-VirtualCameras.ps1 dist\windows\virtual-camera\ -Force
+          Copy-Item virtual-camera\build\Release\GendevVirtualCamera.dll dist\windows\virtual-camera\ -Force
           Copy-Item signaling\* dist\windows\signaling\ -Recurse -Force
+
+          @'
+          @echo off
+          echo === Gendev Webcam 1-Click Setup & Launch ===
+          powershell -ExecutionPolicy Bypass -File "%~dp0virtual-camera\Register-VirtualCameras.ps1" -Count 4
+          start "" "%~dp0GendevWebcam.exe"
+          '@ | Set-Content -Path dist\windows\Install-And-Run.bat -Encoding ascii
+
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
           $zip = "release-artifacts\gendev-webcam-windows-v1.0.0-win-x64.zip"
           Compress-Archive -Path dist\windows\* -DestinationPath $zip -Force

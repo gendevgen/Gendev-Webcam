@@ -41,9 +41,12 @@
                 <Button Content="Connect IP" Padding="14,6" Margin="0,0,8,0"
                         Background="{StaticResource CyanLive}" Foreground="#002026" FontWeight="Bold"
                         Click="ConnectManual_Click" />
-                <Button Content="USB Bridge (ADB)" Padding="12,6"
+                <Button Content="USB Bridge (ADB)" Padding="12,6" Margin="0,0,8,0"
                         Background="{StaticResource StudioSlate}" Foreground="{StaticResource TextPrimary}"
                         BorderBrush="{StaticResource StudioBorder}" Click="UsbBridge_Click" />
+                <Button x:Name="RegisterCamBtn" Content="Auto-Register Cams" Padding="12,6"
+                        Background="{StaticResource SignalEmerald}" Foreground="#022016" FontWeight="Bold"
+                        Click="RegisterVirtualCams_Click" />
             </StackPanel>
         </DockPanel>
 
@@ -53,7 +56,8 @@
             <DockPanel>
                 <TextBlock x:Name="StatusText" Text="Listening on UDP 47470 for Android Gendev Webcam devices…"
                            Foreground="{StaticResource CyanLive}" FontSize="12.5" />
-                <TextBlock DockPanel.Dock="Right" Text="Virtual Cameras: Gendev Webcam 1–4 (Register via virtual-camera\Register-VirtualCameras.ps1)"
+                <TextBlock DockPanel.Dock="Right" x:Name="DllStatusText"
+                           Text="Checking GendevVirtualCamera.dll…"
                            Foreground="{StaticResource TextSecondary}" FontSize="11.5" HorizontalAlignment="Right" />
             </DockPanel>
         </Border>

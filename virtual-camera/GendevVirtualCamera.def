@@ -1,0 +1,6 @@
+LIBRARY GendevVirtualCamera
+EXPORTS
+    DllRegisterServer   PRIVATE
+    DllUnregisterServer PRIVATE
+    RegisterGendevVirtualCamera
+    UnregisterGendevVirtualCamera
