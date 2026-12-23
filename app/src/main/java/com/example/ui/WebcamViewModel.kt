@@ -108,6 +108,7 @@ class WebcamViewModel(application: Application) : AndroidViewModel(application) 
         statusJsonProvider = { buildStatusJson().toString() },
         onRemoteCommand = ::handleRemoteCommand,
         onClientCountChanged = { count ->
+            discoveryManager.isConnectedToPc = count > 0
             _uiState.update { state ->
                 val newConnState = when {
                     !state.isLive -> StreamConnectionState.IDLE
@@ -141,9 +142,27 @@ class WebcamViewModel(application: Application) : AndroidViewModel(application) 
         requestKeyFrame = { videoEncoder.requestKeyFrame() },
     )
 
-    private val discoveryManager = LanDiscoveryManager(application) { pcs ->
-        _uiState.update { it.copy(discoveredPcs = pcs) }
-    }
+    private val autoConnectAttemptedAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private val discoveryManager = LanDiscoveryManager(
+        context = application,
+        onPcsUpdated = { pcs ->
+            _uiState.update { it.copy(discoveredPcs = pcs) }
+        },
+        onPcDiscovered = { pc ->
+            val state = _uiState.value
+            if (!state.settings.autoReconnect) return@LanDiscoveryManager
+            if (state.connectionState == StreamConnectionState.CONNECTING) return@LanDiscoveryManager
+            if (streamServer.isOutboundConnectedTo(pc.host, pc.port)) return@LanDiscoveryManager
+            val now = System.currentTimeMillis()
+            val last = autoConnectAttemptedAt[pc.id] ?: 0L
+            if (now - last < 1500L) return@LanDiscoveryManager
+            autoConnectAttemptedAt[pc.id] = now
+            viewModelScope.launch(Dispatchers.Main) {
+                connectToPc(pc.host, pc.port, pc.name)
+            }
+        },
+    )
 
     private val audioEngine = AudioCaptureEngine(
         context = application,
@@ -337,7 +356,7 @@ class WebcamViewModel(application: Application) : AndroidViewModel(application) 
 
         discoveryManager.sendBeacon(state.settings.deviceName, state.settings.cameraSlot)
         val targetHost = state.activeTargetHost
-        if (!targetHost.isNullOrBlank()) {
+        if (!targetHost.isNullOrBlank() && !streamServer.isOutboundConnectedTo(targetHost, state.activeTargetPort)) {
             connectToPc(targetHost, state.activeTargetPort, state.connectedPcLabel ?: "Windows PC")
         }
     }
@@ -404,7 +423,7 @@ class WebcamViewModel(application: Application) : AndroidViewModel(application) 
                 val minIntervalNs = (1_000_000_000L / state.camera.fps.fps.coerceIn(15, 30))
                 if (nowNs - lastMjpegSentNs >= minIntervalNs) {
                     lastMjpegSentNs = nowNs
-                    yuvConverter.toJpeg(image, quality = 76)?.let { jpeg ->
+                    yuvConverter.toJpeg(image, quality = 70)?.let { jpeg ->
                         if (streamServer.hasH264Clients) {
                             streamServer.broadcastJpegFrame(jpeg, ptsUs)
                         }
@@ -527,8 +546,9 @@ class WebcamViewModel(application: Application) : AndroidViewModel(application) 
     private fun scheduleReconnect(host: String, port: Int, pcName: String) {
         reconnectJob?.cancel()
         reconnectJob = viewModelScope.launch {
-            delay(2000)
+            delay(600)
             if (!isActive || !_uiState.value.isLive) return@launch
+            if (streamServer.isOutboundConnectedTo(host, port)) return@launch
             _uiState.update { it.copy(connectionState = StreamConnectionState.RECONNECTING) }
             connectToPc(host, port, pcName)
         }
@@ -689,10 +709,12 @@ class WebcamViewModel(application: Application) : AndroidViewModel(application) 
 
     // Settings, Identity, Presets
     fun updateDeviceName(name: String) {
+        discoveryManager.updateBeaconIdentity(name, _uiState.value.settings.cameraSlot)
         viewModelScope.launch { prefs.updateDeviceName(name) }
     }
 
     fun updateCameraSlot(slot: Int) {
+        discoveryManager.updateBeaconIdentity(_uiState.value.settings.deviceName, slot)
         viewModelScope.launch { prefs.updateCameraSlot(slot) }
     }
 

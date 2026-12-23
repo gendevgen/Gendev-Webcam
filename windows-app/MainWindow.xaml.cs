@@ -34,13 +34,17 @@ public partial class MainWindow : Window
             _vcam,
             action => Dispatcher.Invoke(action),
             msg => Dispatcher.Invoke(() => StatusText.Text = msg));
+        _tcpServer.SlotConnected += slot => Dispatcher.Invoke(() =>
+        {
+            if (_receivers.TryGetValue(slot, out var r)) r.Stop();
+        });
         _tcpServer.Start();
 
         var ips = string.Join(" / ", PcTcpServer.GetLocalIpv4Addresses());
-        StatusText.Text = $"PC Ready — Enter IP {ips} (port 47471) on Android or wait for auto-discovery";
+        StatusText.Text = $"PC Ready — Open APK on Wi-Fi for instant auto-connect ({ips}:47471)";
 
         _discovery.PhoneDiscovered += OnPhoneDiscovered;
-        _discovery.Start(Environment.MachineName + "-PC", activeSlots: 0, maxSlots: 8);
+        _discovery.Start(Environment.MachineName + "-PC", () => _tcpServer.ActiveSlotCount, maxSlots: 8);
         RefreshVirtualCamStatus();
         Closed += (_, _) => ShutdownServices();
     }
@@ -94,8 +98,8 @@ public partial class MainWindow : Window
         {
             var slot = Math.Clamp(phone.Slot, 1, _sessions.Count);
             var session = _sessions[slot - 1];
-            // If phone already pushed into our inbound TCP server, don't open a duplicate outbound socket
-            if (session.IsConnected && session.Host == phone.Host) return;
+            // If phone already pushed into our inbound TCP server, NEVER open a duplicate outbound socket
+            if (_tcpServer.HasActiveSlot(slot) || (session.IsConnected && session.Host == phone.Host)) return;
 
             bool hostChanged = session.Host != phone.Host || session.TcpPort != phone.TcpPort;
             session.DeviceName = phone.Name;

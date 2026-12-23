@@ -27,6 +27,9 @@ public sealed class DeviceStreamReceiver : IDisposable
     private NetworkStream? _controlStream;
     private byte[] _pixelBuffer = Array.Empty<byte>();
     private static readonly HttpClient SharedHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
+    private long _lastFrameTicks;
+    private long _liveFramesWindow;
+    private long _liveBytesWindow;
 
     public DeviceStreamReceiver(DeviceSession session, VirtualCameraBridge vcam, Action<Action> uiDispatch)
     {
@@ -43,6 +46,7 @@ public sealed class DeviceStreamReceiver : IDisposable
         var token = _cts.Token;
         _ = Task.Run(() => RunH264ControlLoopAsync(token), token);
         _ = Task.Run(() => RunMjpegPixelLoopAsync(token), token);
+        _ = Task.Run(() => RunMetricsLoopAsync(token), token);
     }
 
     public void Stop()
@@ -76,6 +80,39 @@ public sealed class DeviceStreamReceiver : IDisposable
         catch { }
     }
 
+    private bool HasRecentVideoFrame()
+    {
+        var last = Interlocked.Read(ref _lastFrameTicks);
+        return last > 0 && (DateTime.UtcNow.Ticks - last) < TimeSpan.FromSeconds(2).Ticks;
+    }
+
+    private async Task RunMetricsLoopAsync(CancellationToken ct)
+    {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        while (!ct.IsCancellationRequested)
+        {
+            try { await Task.Delay(1000, ct); } catch (OperationCanceledException) { break; }
+            long frames = Interlocked.Exchange(ref _liveFramesWindow, 0);
+            long bytes = Interlocked.Exchange(ref _liveBytesWindow, 0);
+            double elapsedMs = Math.Max(1.0, clock.Elapsed.TotalMilliseconds);
+            clock.Restart();
+
+            double fps = frames * 1000.0 / elapsedMs;
+            int kbps = (int)((bytes * 8.0) / elapsedMs);
+            if (frames > 0 || HasRecentVideoFrame())
+            {
+                _uiDispatch(() =>
+                {
+                    _session.Fps = fps;
+                    _session.BitrateKbps = kbps;
+                    _session.IsLive = true;
+                    _session.IsConnected = true;
+                    _session.Status = $"Live → {_session.VirtualCameraName}";
+                });
+            }
+        }
+    }
+
     private async Task RunH264ControlLoopAsync(CancellationToken ct)
     {
         var header = new byte[13];
@@ -84,8 +121,10 @@ public sealed class DeviceStreamReceiver : IDisposable
             try
             {
                 var sw = System.Diagnostics.Stopwatch.StartNew();
+                using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                connectCts.CancelAfter(1200);
                 _controlClient = new TcpClient { NoDelay = true, ReceiveBufferSize = 256 * 1024 };
-                await _controlClient.ConnectAsync(_session.Host, _session.TcpPort, ct);
+                await _controlClient.ConnectAsync(_session.Host, _session.TcpPort, connectCts.Token);
                 _controlStream = _controlClient.GetStream();
                 sw.Stop();
 
@@ -97,10 +136,6 @@ public sealed class DeviceStreamReceiver : IDisposable
                     _session.Status = "Live → " + _session.VirtualCameraName;
                 });
 
-                long bytesWindow = 0;
-                long framesWindow = 0;
-                var metricClock = System.Diagnostics.Stopwatch.StartNew();
-
                 while (!ct.IsCancellationRequested && _controlClient.Connected)
                 {
                     await ReadExactAsync(_controlStream, header, ct);
@@ -110,47 +145,34 @@ public sealed class DeviceStreamReceiver : IDisposable
 
                     var payload = new byte[payloadLen];
                     await ReadExactAsync(_controlStream, payload, ct);
-                    bytesWindow += 13 + payloadLen;
 
                     if (pktType == 0x02 || pktType == 0x03)
                     {
-                        framesWindow++;
+                        Interlocked.Add(ref _liveBytesWindow, 13 + payloadLen);
                     }
                     else if (pktType == 0x06) // Single-port JPEG frame over TCP 47471
                     {
-                        framesWindow++;
                         DecodeAndPublishFrame(payload);
                     }
                     else if (pktType == 0x05)
                     {
                         HandleJsonPacket(payload);
                     }
-
-                    if (metricClock.ElapsedMilliseconds >= 1000)
-                    {
-                        double fps = framesWindow * 1000.0 / metricClock.ElapsedMilliseconds;
-                        int kbps = (int)((bytesWindow * 8L) / metricClock.ElapsedMilliseconds);
-                        bytesWindow = 0;
-                        framesWindow = 0;
-                        metricClock.Restart();
-                        _uiDispatch(() =>
-                        {
-                            _session.Fps = fps;
-                            _session.BitrateKbps = kbps;
-                        });
-                    }
                 }
             }
-            catch (OperationCanceledException) { break; }
-            catch (Exception ex)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+            catch
             {
-                _uiDispatch(() =>
+                if (!HasRecentVideoFrame())
                 {
-                    _session.IsConnected = false;
-                    _session.IsLive = false;
-                    _session.Status = $"Reconnecting ({ex.Message})";
-                });
-                try { await Task.Delay(2000, ct); } catch (OperationCanceledException) { break; }
+                    _uiDispatch(() =>
+                    {
+                        _session.IsConnected = false;
+                        _session.IsLive = false;
+                        _session.Status = "Connecting (TCP 47471)…";
+                    });
+                }
+                try { await Task.Delay(600, ct); } catch (OperationCanceledException) { break; }
             }
         }
     }
@@ -165,7 +187,9 @@ public sealed class DeviceStreamReceiver : IDisposable
         {
             try
             {
-                using var resp = await SharedHttp.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+                using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                reqCts.CancelAfter(2500);
+                using var resp = await SharedHttp.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, reqCts.Token);
                 resp.EnsureSuccessStatusCode();
                 using var stream = await resp.Content.ReadAsStreamAsync(ct);
 
@@ -193,11 +217,11 @@ public sealed class DeviceStreamReceiver : IDisposable
                     }
                 }
             }
-            catch (OperationCanceledException) { break; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch
             {
-                _vcam.MarkSlotStandby(_session.Slot);
-                try { await Task.Delay(1800, ct); } catch (OperationCanceledException) { break; }
+                if (!HasRecentVideoFrame()) _vcam.MarkSlotStandby(_session.Slot);
+                try { await Task.Delay(600, ct); } catch (OperationCanceledException) { break; }
             }
         }
     }
@@ -232,6 +256,10 @@ public sealed class DeviceStreamReceiver : IDisposable
 
             long tsUs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1000L;
             _vcam.PushBgra32Frame(_session.Slot, _pixelBuffer, width, height, stride, tsUs);
+
+            Interlocked.Exchange(ref _lastFrameTicks, DateTime.UtcNow.Ticks);
+            Interlocked.Increment(ref _liveFramesWindow);
+            Interlocked.Add(ref _liveBytesWindow, jpegBytes.Length);
 
             // Also update the WPF dashboard preview
             _uiDispatch(() =>

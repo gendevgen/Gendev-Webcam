@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class LanDiscoveryManager(
     context: Context,
     private val onPcsUpdated: (List<DiscoveredPc>) -> Unit,
+    private val onPcDiscovered: ((DiscoveredPc) -> Unit)? = null,
 ) {
     companion object {
         private const val TAG = "LanDiscovery"
@@ -36,44 +37,103 @@ class LanDiscoveryManager(
 
     private var udpSocket: DatagramSocket? = null
     private var listenerThread: Thread? = null
+    private var beaconThread: Thread? = null
     private var nsdListener: NsdManager.DiscoveryListener? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
 
+    @Volatile
+    private var beaconDeviceName: String = "Android Phone"
+
+    @Volatile
+    private var beaconSlot: Int = 1
+
+    @Volatile
+    var isConnectedToPc: Boolean = false
+
     fun start(deviceName: String, slot: Int) {
-        if (running.getAndSet(true)) return
+        beaconDeviceName = deviceName
+        beaconSlot = slot
+        if (running.getAndSet(true)) {
+            sendBeacon(deviceName, slot)
+            return
+        }
         startUdpListener()
+        startBeaconLoop()
         startNsdDiscovery()
         registerPhoneService(deviceName, slot)
         sendBeacon(deviceName, slot)
     }
 
-    fun sendBeacon(deviceName: String, slot: Int) {
-        Thread({
-            try {
-                val payload = JSONObject()
-                    .put("app", "gendev-webcam")
-                    .put("role", "phone")
-                    .put("name", deviceName)
-                    .put("slot", slot)
-                    .put("tcpPort", LanStreamServer.H264_TCP_PORT)
-                    .put("httpPort", LanStreamServer.HTTP_MJPEG_PORT)
-                    .toString()
-                    .toByteArray(Charsets.UTF_8)
+    fun updateBeaconIdentity(deviceName: String, slot: Int) {
+        beaconDeviceName = deviceName
+        beaconSlot = slot
+    }
 
-                DatagramSocket().use { sock ->
-                    sock.broadcast = true
-                    val packet = DatagramPacket(
-                        payload,
-                        payload.size,
-                        InetAddress.getByName("255.255.255.255"),
-                        UDP_DISCOVERY_PORT,
-                    )
-                    sock.send(packet)
+    private fun startBeaconLoop() {
+        beaconThread = Thread({
+            while (running.get()) {
+                if (!isConnectedToPc) {
+                    sendBeaconNow(beaconDeviceName, beaconSlot)
                 }
-            } catch (_: Throwable) {
+                try {
+                    Thread.sleep(if (isConnectedToPc) 4000L else 1000L)
+                } catch (_: InterruptedException) {
+                    break
+                }
             }
+        }, "GendevUdpBeaconLoop").apply { start() }
+    }
+
+    fun sendBeacon(deviceName: String, slot: Int) {
+        beaconDeviceName = deviceName
+        beaconSlot = slot
+        Thread({
+            sendBeaconNow(deviceName, slot)
             pruneAndEmit()
         }, "GendevUdpBeacon").start()
+    }
+
+    private fun sendBeaconNow(deviceName: String, slot: Int) {
+        try {
+            val payload = JSONObject()
+                .put("app", "gendev-webcam")
+                .put("role", "phone")
+                .put("name", deviceName)
+                .put("slot", slot)
+                .put("tcpPort", LanStreamServer.H264_TCP_PORT)
+                .put("httpPort", LanStreamServer.HTTP_MJPEG_PORT)
+                .toString()
+                .toByteArray(Charsets.UTF_8)
+
+            val targets = LinkedHashSet<String>()
+            targets.add("255.255.255.255")
+            runCatching {
+                val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
+                while (interfaces != null && interfaces.hasMoreElements()) {
+                    val ni = interfaces.nextElement()
+                    if (!ni.isUp || ni.isLoopback) continue
+                    for (ia in ni.interfaceAddresses) {
+                        ia.broadcast?.hostAddress?.let { targets.add(it) }
+                    }
+                }
+            }
+
+            DatagramSocket().use { sock ->
+                sock.broadcast = true
+                for (ip in targets) {
+                    runCatching {
+                        val packet = DatagramPacket(
+                            payload,
+                            payload.size,
+                            InetAddress.getByName(ip),
+                            UDP_DISCOVERY_PORT,
+                        )
+                        sock.send(packet)
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     fun measureTcpRtt(host: String, port: Int, onResult: (Int?) -> Unit) {
@@ -109,7 +169,7 @@ class LanDiscoveryManager(
                             json.optString("role") == "pc"
                         ) {
                             val id = "$host:${json.optInt("tcpPort", 47471)}"
-                            discoveredMap[id] = DiscoveredPc(
+                            val pc = DiscoveredPc(
                                 id = id,
                                 name = json.optString("name", "Windows PC"),
                                 host = host,
@@ -121,7 +181,9 @@ class LanDiscoveryManager(
                                 maxSlots = json.optInt("maxSlots", 8),
                                 requiresPassword = json.optBoolean("requiresPassword", false),
                             )
+                            discoveredMap[id] = pc
                             pruneAndEmit()
+                            onPcDiscovered?.invoke(pc)
                         }
                     }
                 }
@@ -204,6 +266,8 @@ class LanDiscoveryManager(
 
     fun stop() {
         running.set(false)
+        beaconThread?.interrupt()
+        beaconThread = null
         runCatching { udpSocket?.close() }
         udpSocket = null
         nsdListener?.let { listener -> runCatching { nsdManager?.stopServiceDiscovery(listener) } }

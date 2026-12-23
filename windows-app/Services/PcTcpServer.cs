@@ -36,6 +36,18 @@ public sealed class PcTcpServer : IDisposable
     private readonly Dictionary<int, ClientHandle> _activeBySlot = new();
     private readonly object _gate = new();
 
+    public event Action<int>? SlotConnected;
+
+    public bool HasActiveSlot(int slot)
+    {
+        lock (_gate) return _activeBySlot.ContainsKey(slot);
+    }
+
+    public int ActiveSlotCount
+    {
+        get { lock (_gate) return _activeBySlot.Count; }
+    }
+
     public PcTcpServer(
         IReadOnlyList<DeviceSession> sessions,
         VirtualCameraBridge vcam,
@@ -172,6 +184,7 @@ public sealed class PcTcpServer : IDisposable
                             }
                             _activeBySlot[assignedSlot] = new ClientHandle(client, stream);
                         }
+                        SlotConnected?.Invoke(assignedSlot);
                         var s = _sessions[assignedSlot - 1];
                         _uiDispatch(() =>
                         {
@@ -252,6 +265,7 @@ public sealed class PcTcpServer : IDisposable
             }
             _activeBySlot[slot] = new ClientHandle(client, stream);
         }
+        SlotConnected?.Invoke(slot);
         var s = _sessions[slot - 1];
         _uiDispatch(() =>
         {

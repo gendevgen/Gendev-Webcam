@@ -72,6 +72,13 @@ class LanStreamServer(
     val hasH264Clients: Boolean
         get() = h264Clients.isNotEmpty() || outboundClient != null
 
+    fun isOutboundConnectedTo(host: String, port: Int): Boolean {
+        val c = outboundClient ?: return false
+        if (c.isDead || c.socket.isClosed) return false
+        val remote = c.socket.inetAddress?.hostAddress ?: return false
+        return remote == host && c.socket.port == port
+    }
+
     val activeClientCount: Int
         get() = h264Clients.size + mjpegClients.size + if (outboundClient != null) 1 else 0
 
@@ -108,7 +115,7 @@ class LanStreamServer(
                 val socket = Socket()
                 socket.tcpNoDelay = true
                 socket.sendBufferSize = 256 * 1024
-                socket.connect(InetSocketAddress(host, port), 6000)
+                socket.connect(InetSocketAddress(host, port), 2500)
                 val rtt = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(1)
                 onRttUpdated(rtt)
 
@@ -239,12 +246,22 @@ class LanStreamServer(
     }
 
     private fun runTcpServer() {
-        try {
-            val server = ServerSocket().apply {
-                reuseAddress = true
-                bind(InetSocketAddress(H264_TCP_PORT))
+        var attempt = 0
+        while (running.get() && tcpServerSocket == null && attempt < 3) {
+            try {
+                val server = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(H264_TCP_PORT))
+                }
+                tcpServerSocket = server
+            } catch (t: Throwable) {
+                attempt++
+                Log.w(TAG, "TCP bind attempt $attempt failed: ${t.message}")
+                if (attempt < 3) runCatching { Thread.sleep(300L) }
             }
-            tcpServerSocket = server
+        }
+        val server = tcpServerSocket ?: return
+        try {
             while (running.get()) {
                 val socket = server.accept()
                 socket.tcpNoDelay = true
