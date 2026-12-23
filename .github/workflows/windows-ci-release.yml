@@ -19,10 +19,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup .NET 8 SDK
-        uses: actions/setup-dotnet@v4
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
         with:
-          dotnet-version: "8.0.x"
+          workspaces: windows-tauri/src-tauri -> target
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install @tauri-apps/cli v2
+        shell: pwsh
+        run: npm install -g @tauri-apps/cli@2
 
       - name: Build Virtual Camera DLL (x64)
         shell: pwsh
@@ -36,29 +48,48 @@ jobs:
           cmake -S virtual-camera -B virtual-camera/build32 -A Win32
           cmake --build virtual-camera/build32 --config Release
 
-      - name: Publish Gendev Webcam Desktop (win-x64)
-        working-directory: windows-app
-        run: |
-          dotnet restore GendevWebcam.Windows.csproj
-          dotnet publish GendevWebcam.Windows.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -o ..\dist\windows
-
-      - name: Install Inno Setup 6
+      - name: Stage Virtual Camera DLLs & scripts into Tauri resources
         shell: pwsh
         run: |
-          choco install innosetup -y --no-progress
+          $resDir = "windows-tauri\src-tauri\resources\virtual-camera"
+          New-Item -ItemType Directory -Force -Path $resDir | Out-Null
 
-      - name: Build Windows Setup Installer (.exe) & SHA-256
+          $dll64 = "virtual-camera\build64\Release\GendevVirtualCamera.dll"
+          $dll32 = "virtual-camera\build32\Release\GendevVirtualCamera.dll"
+          if (!(Test-Path $dll64)) { throw "Missing x64 DLL at $dll64" }
+          if (!(Test-Path $dll32)) { throw "Missing x86 DLL at $dll32" }
+
+          Copy-Item $dll64 "$resDir\GendevVirtualCamera64.dll" -Force
+          Copy-Item $dll32 "$resDir\GendevVirtualCamera32.dll" -Force
+          Copy-Item "virtual-camera\Register-VirtualCameras.ps1" "$resDir\Register-VirtualCameras.ps1" -Force
+          Copy-Item "virtual-camera\Uninstall-VirtualCameras.ps1" "$resDir\Uninstall-VirtualCameras.ps1" -Force
+
+      - name: Generate Tauri Windows icons
+        working-directory: windows-tauri
+        shell: pwsh
+        run: tauri icon src-tauri/icons/icon.png
+
+      - name: Build Tauri v2 NSIS Installer (.exe)
+        working-directory: windows-tauri
+        shell: pwsh
+        run: tauri build --bundles nsis
+
+      - name: Package .exe & SHA-256 checksum (no zip)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          & $iscc windows-app\installer\GendevWebcam.iss
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $nsisDir = "windows-tauri\src-tauri\target\release\bundle\nsis"
+          $built = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if ($null -eq $built) {
+            throw "NSIS installer (*-setup.exe) not found in $nsisDir"
+          }
 
           $exe = "release-artifacts\GendevWebcam-Setup-v1.0.0.exe"
-          if (!(Test-Path $exe)) { throw "Installer not found at $exe" }
+          Copy-Item $built.FullName $exe -Force
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
           "$hash  GendevWebcam-Setup-v1.0.0.exe" | Out-File -Encoding ascii "$exe.sha256"
+
+          Get-ChildItem release-artifacts | Format-Table Name, Length
 
       - name: Upload Windows Installer Artifact
         uses: actions/upload-artifact@v4

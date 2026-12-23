@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gendev Webcam — Multi-Device Controller</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="pulse-dot"></span>
+        <div>
+          <div class="brand-title">GENDEV WEBCAM</div>
+          <div class="brand-sub">Tauri v2 + Rust • Multi-Device Virtual Camera</div>
+        </div>
+      </div>
+
+      <div class="actions">
+        <input id="manual-ip" class="input" type="text" placeholder="192.168.1.100" />
+        <select id="manual-slot" class="select">
+          <option value="1">CAM 1</option>
+          <option value="2">CAM 2</option>
+          <option value="3">CAM 3</option>
+          <option value="4">CAM 4</option>
+        </select>
+        <button id="btn-connect" class="btn btn-primary">Connect IP</button>
+        <button id="btn-usb" class="btn">USB (ADB)</button>
+        <button id="btn-register" class="btn btn-emerald">Register Cams</button>
+        <button id="btn-log" class="btn">VCam Log</button>
+      </div>
+    </header>
+
+    <section class="status-bar">
+      <span id="status-text" class="status-main">Starting Rust TCP/UDP engine…</span>
+      <span id="vcam-status" class="status-right">Checking DirectShow cameras…</span>
+    </section>
+
+    <main id="camera-grid" class="grid"></main>
+
+    <footer class="footer">
+      Gendev Webcam Desktop v1.0.0 • Tauri v2 + Rust • Zero Cloud • Direct LAN/USB Hardware Pipeline
+    </footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
