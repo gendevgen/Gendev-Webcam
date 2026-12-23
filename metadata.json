@@ -1,0 +1,6 @@
+{
+  "name": "Gendev Webcam",
+  "description": "Open-source multi-device Android-to-PC webcam streamer with hardware H.264, LAN/USB transport, audio, and Windows virtual camera companion.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

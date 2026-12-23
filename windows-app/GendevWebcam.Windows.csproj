@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>GendevWebcam</AssemblyName>
+    <RootNamespace>GendevWebcam.Windows</RootNamespace>
+    <Version>1.0.0</Version>
+    <Company>Gendev Webcam Open Source</Company>
+    <Product>Gendev Webcam Desktop</Product>
+    <Description>Multi-device Android smartphone webcam receiver and virtual camera controller for Windows.</Description>
+  </PropertyGroup>
+
+</Project>

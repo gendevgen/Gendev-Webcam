@@ -1,0 +1,92 @@
+<resources>
+    <string name="app_name">Gendev Webcam</string>
+
+    <!-- Navigation -->
+    <string name="nav_camera">Camera</string>
+    <string name="nav_connect">Connect</string>
+    <string name="nav_audio">Audio</string>
+    <string name="nav_stats">Stats</string>
+
+    <!-- Status Badges -->
+    <string name="status_live">LIVE</string>
+    <string name="status_standby">STANDBY</string>
+    <string name="status_reconnecting">RECONNECTING</string>
+    <string name="status_connecting">CONNECTING</string>
+    <string name="status_privacy">PRIVACY ON</string>
+    <string name="status_usb_ready">USB READY</string>
+
+    <!-- Primary Actions -->
+    <string name="action_start_camera">Start Camera</string>
+    <string name="action_stop_camera">Stop Camera</string>
+    <string name="action_grant_camera">Enable Camera</string>
+    <string name="action_grant_audio">Enable Microphone</string>
+    <string name="action_switch_lens">Switch camera lens</string>
+    <string name="action_toggle_torch">Toggle flashlight</string>
+    <string name="action_rotate">Rotate video</string>
+    <string name="action_mirror">Mirror video</string>
+    <string name="action_fullscreen">Toggle fullscreen</string>
+    <string name="action_controls">Camera controls</string>
+    <string name="action_scan_lan">Scan LAN</string>
+    <string name="action_connect">Connect</string>
+    <string name="action_disconnect">Disconnect</string>
+    <string name="action_copy">Copy</string>
+    <string name="action_copied">Copied to clipboard</string>
+    <string name="action_show_qr">Show My QR</string>
+    <string name="action_scan_qr">Scan PC QR</string>
+    <string name="action_save_preset">Save Preset</string>
+    <string name="action_apply">Apply</string>
+    <string name="action_forget">Forget</string>
+    <string name="action_mute">Mute microphone</string>
+    <string name="action_unmute">Unmute microphone</string>
+    <string name="action_close">Close</string>
+
+    <!-- Camera & Permission States -->
+    <string name="camera_permission_title">Camera access required</string>
+    <string name="camera_permission_desc">Gendev Webcam streams your smartphone lens directly to Windows over Wi-Fi or USB with hardware H.264 encoding. No cloud required.</string>
+    <string name="audio_permission_title">Microphone access required</string>
+    <string name="audio_permission_desc">Enable microphone access to monitor audio levels and optionally transmit synced audio to your PC.</string>
+    <string name="privacy_curtain_title">Privacy shutter active</string>
+    <string name="privacy_curtain_desc">Video frames are paused locally. PC virtual camera holds a black frame until resumed.</string>
+
+    <!-- Notification -->
+    <string name="notif_channel_name">Webcam Streaming</string>
+    <string name="notif_channel_desc">Active camera and microphone broadcast status</string>
+    <string name="notif_action_stop">Stop</string>
+    <string name="notif_action_mute">Mute</string>
+    <string name="notif_action_unmute">Unmute</string>
+
+    <!-- Connect Screen -->
+    <string name="connect_identity_title">Device Identity</string>
+    <string name="connect_device_name_label">Device name</string>
+    <string name="connect_camera_slot_label">Virtual camera slot</string>
+    <string name="connect_endpoints_title">Direct LAN Endpoints</string>
+    <string name="connect_endpoints_subtitle">Open the HTTP MJPEG URL in any browser, OBS, or VLC, or point the Gendev Windows app at the H.264 port.</string>
+    <string name="connect_discovered_title">Discovered PCs on LAN</string>
+    <string name="connect_no_pcs">Listening for Gendev Desktop receivers on UDP 47470 and mDNS…</string>
+    <string name="connect_manual_title">Manual IP Connection</string>
+    <string name="connect_usb_title">USB Low-Latency Mode</string>
+    <string name="connect_usb_desc">Connect via USB and run the ADB command below on Windows (or click USB Auto in Gendev Desktop) to bridge port 47471 over cable with sub-40ms latency.</string>
+    <string name="connect_trusted_title">Trusted PCs</string>
+    <string name="connect_pairing_password">Pairing password (optional)</string>
+
+    <!-- Audio Screen -->
+    <string name="audio_stream_toggle">Transmit audio to PC</string>
+    <string name="audio_stream_subtitle">Windows users can still pick a laptop or USB mic independently.</string>
+    <string name="audio_source_title">Input Source</string>
+    <string name="audio_gain_title">Input Gain</string>
+    <string name="audio_sync_title">A/V Sync Offset</string>
+    <string name="audio_monitor_title">Headphone Monitor</string>
+    <string name="audio_monitor_warning">Use headphones to prevent echo feedback.</string>
+
+    <!-- Stats Screen -->
+    <string name="stats_codec_title">Hardware Encoder Pipeline</string>
+    <string name="stats_perf_title">Live Telemetry</string>
+    <string name="stats_profiles_title">Performance Profile</string>
+    <string name="stats_presets_title">Camera Presets</string>
+    <string name="stats_settings_title">Preferences</string>
+    <string name="stats_theme_title">Appearance</string>
+    <string name="stats_keep_awake">Keep screen awake while live</string>
+    <string name="stats_auto_reconnect">Auto-reconnect on Wi-Fi drop</string>
+    <string name="stats_adaptive_bitrate">Adaptive bitrate control</string>
+    <string name="stats_open_source_note">Gendev Webcam • Open Source (MIT) • Zero Cloud Required</string>
+</resources>
