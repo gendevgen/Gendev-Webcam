@@ -44,9 +44,12 @@
                 <Button Content="USB Bridge (ADB)" Padding="12,6" Margin="0,0,8,0"
                         Background="{StaticResource StudioSlate}" Foreground="{StaticResource TextPrimary}"
                         BorderBrush="{StaticResource StudioBorder}" Click="UsbBridge_Click" />
-                <Button x:Name="RegisterCamBtn" Content="Auto-Register Cams" Padding="12,6"
+                <Button x:Name="RegisterCamBtn" Content="Auto-Register Cams" Padding="12,6" Margin="0,0,8,0"
                         Background="{StaticResource SignalEmerald}" Foreground="#022016" FontWeight="Bold"
                         Click="RegisterVirtualCams_Click" />
+                <Button Content="VCam Log" Padding="10,6"
+                        Background="{StaticResource StudioSlate}" Foreground="{StaticResource TextPrimary}"
+                        BorderBrush="{StaticResource StudioBorder}" Click="OpenVcamLog_Click" />
             </StackPanel>
         </DockPanel>
 

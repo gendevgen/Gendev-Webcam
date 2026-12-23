@@ -45,6 +45,20 @@ public sealed class VirtualCameraBridge : IDisposable
         return candidates.FirstOrDefault(File.Exists);
     }
 
+    public static string? FindVirtualCameraDll32()
+    {
+        var baseDir = AppContext.BaseDirectory;
+        var candidates = new[]
+        {
+            Path.Combine(baseDir, "virtual-camera", "GendevVirtualCamera32.dll"),
+            Path.Combine(baseDir, "GendevVirtualCamera32.dll"),
+            Path.Combine(baseDir, "virtual-camera", "build32", "Release", "GendevVirtualCamera.dll")
+        };
+        return candidates.FirstOrDefault(File.Exists);
+    }
+
+    public static string GetLogPath() => Path.Combine(Path.GetTempPath(), "gendev_vcam.log");
+
     public static bool AreVirtualCamerasRegistered()
     {
         try
@@ -61,21 +75,30 @@ public sealed class VirtualCameraBridge : IDisposable
 
     public static (bool Success, string Message) TryRegisterVirtualCameras()
     {
-        var dll = FindVirtualCameraDll();
-        if (dll is null)
+        var dll64 = FindVirtualCameraDll();
+        var dll32 = FindVirtualCameraDll32();
+        if (dll64 is null && dll32 is null)
             return (false, "GendevVirtualCamera64.dll not found next to app. Run the official GendevWebcam-Setup installer (.exe).");
 
         try
         {
-            var psi = new ProcessStartInfo("regsvr32.exe", $"/s \"{dll}\"")
+            var cmds = new List<string>();
+            if (dll64 is not null)
+                cmds.Add($"\"%SystemRoot%\\System32\\regsvr32.exe\" /s \"{dll64}\"");
+            if (dll32 is not null && Environment.Is64BitOperatingSystem)
+                cmds.Add($"\"%SystemRoot%\\SysWOW64\\regsvr32.exe\" /s \"{dll32}\"");
+
+            var psi = new ProcessStartInfo("cmd.exe", $"/c {string.Join(" && ", cmds)}")
             {
                 UseShellExecute = true,
-                Verb = "runas"
+                Verb = "runas",
+                WindowStyle = ProcessWindowStyle.Hidden
             };
             using var proc = Process.Start(psi);
             proc?.WaitForExit(15000);
+            var tag = dll32 is not null ? "x64+x86" : "x64";
             return proc?.ExitCode == 0
-                ? (true, "Registered Gendev Webcam 1–4! Restart Zoom/Meet/OBS if open.")
+                ? (true, $"Registered Gendev Webcam 1–4 ({tag})! Restart Zoom/Meet/OBS if open.")
                 : (false, $"Registration exited with code {proc?.ExitCode ?? -1}.");
         }
         catch (Exception ex)

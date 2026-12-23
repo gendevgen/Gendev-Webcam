@@ -70,6 +70,24 @@ public partial class MainWindow : Window
         RefreshVirtualCamStatus();
     }
 
+    private void OpenVcamLog_Click(object sender, RoutedEventArgs e)
+    {
+        var logPath = VirtualCameraBridge.GetLogPath();
+        if (!System.IO.File.Exists(logPath))
+        {
+            StatusText.Text = $"No log yet at {logPath} — select Gendev Webcam 1 in Zoom first.";
+            return;
+        }
+        try
+        {
+            Process.Start(new ProcessStartInfo("notepad.exe", $"\"{logPath}\"") { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"Cannot open log: {ex.Message}";
+        }
+    }
+
     private void OnPhoneDiscovered(DiscoveredPhone phone)
     {
         Dispatcher.Invoke(() =>

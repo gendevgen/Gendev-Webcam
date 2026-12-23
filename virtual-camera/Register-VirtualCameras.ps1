@@ -10,23 +10,39 @@ if (-not $isAdmin) {
     exit 0
 }
 
-$candidates = @(
+$dll64Candidates = @(
+    (Join-Path $PSScriptRoot "GendevVirtualCamera64.dll"),
     (Join-Path $PSScriptRoot "GendevVirtualCamera.dll"),
+    (Join-Path $PSScriptRoot "build64\Release\GendevVirtualCamera.dll"),
     (Join-Path $PSScriptRoot "build\Release\GendevVirtualCamera.dll"),
-    (Join-Path $PSScriptRoot "..\GendevVirtualCamera.dll")
+    (Join-Path $PSScriptRoot "..\GendevVirtualCamera64.dll")
 )
-$dllPath = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+$dll32Candidates = @(
+    (Join-Path $PSScriptRoot "GendevVirtualCamera32.dll"),
+    (Join-Path $PSScriptRoot "build32\Release\GendevVirtualCamera.dll"),
+    (Join-Path $PSScriptRoot "..\GendevVirtualCamera32.dll")
+)
+$dll64 = $dll64Candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+$dll32 = $dll32Candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 
-if (-not $dllPath) {
-    Write-Error "GendevVirtualCamera.dll not found. Download the official release zip from GitHub Releases or build via CMake."
+if (-not $dll64 -and -not $dll32) {
+    Write-Error "GendevVirtualCamera64.dll not found. Install using GendevWebcam-Setup-v1.0.0.exe from GitHub Releases or build via CMake."
     Pause
     exit 1
 }
 
 Write-Host "Registering Gendev Webcam 1..$Count DirectShow Virtual Cameras (Win10/Win11)..."
-regsvr32 /s "$dllPath"
-if ($LASTEXITCODE -eq 0) {
+$exitCode = 0
+if ($dll64) {
+    & "$env:SystemRoot\System32\regsvr32.exe" /s "$dll64"
+    if ($LASTEXITCODE -ne 0) { $exitCode = $LASTEXITCODE }
+}
+if ($dll32 -and [Environment]::Is64BitOperatingSystem) {
+    & "$env:SystemRoot\SysWOW64\regsvr32.exe" /s "$dll32"
+    if ($LASTEXITCODE -ne 0) { $exitCode = $LASTEXITCODE }
+}
+if ($exitCode -eq 0) {
     Write-Host "SUCCESS: Gendev Webcam 1..$Count registered! Restart Zoom, Google Meet, Discord, or OBS to select them."
 } else {
-    Write-Warning "regsvr32 returned exit code $LASTEXITCODE."
+    Write-Warning "regsvr32 returned exit code $exitCode."
 }

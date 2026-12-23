@@ -814,7 +814,12 @@ public:
                 slot_, hr, req.cBuffers, req.cbBuffer, req.cbAlign,
                 actual.cBuffers, actual.cbBuffer, actual.cbAlign);
 
-        if (FAILED(hr) && !usedFallbackAlloc) {
+        const bool allocTooSmall = SUCCEEDED(hr) && actual.cbBuffer < static_cast<long>(acceptedMt->lSampleSize);
+        if ((FAILED(hr) || allocTooSmall) && !usedFallbackAlloc) {
+            if (allocTooSmall) {
+                VCamLog("Slot %d Receiver allocator too small (%ld < %ld) — using CLSID_MemoryAllocator",
+                        slot_, actual.cbBuffer, static_cast<long>(acceptedMt->lSampleSize));
+            }
             pAlloc->Release();
             pAlloc = nullptr;
             hr = CoCreateInstance(CLSID_MemoryAllocator, nullptr, CLSCTX_INPROC_SERVER,
@@ -827,7 +832,9 @@ public:
                         slot_, hr, actual.cBuffers, actual.cbBuffer, actual.cbAlign);
             }
         }
-        if (FAILED(hr) || !pAlloc) {
+        if (FAILED(hr) || !pAlloc || actual.cbBuffer < static_cast<long>(acceptedMt->lSampleSize)) {
+            VCamLog("Slot %d Final allocator unsuitable hr=0x%08lX actual.cbBuffer=%ld need=%ld",
+                    slot_, hr, actual.cbBuffer, static_cast<long>(acceptedMt->lSampleSize));
             if (pAlloc) pAlloc->Release();
             pMemIn->Release();
             rollbackConnection();
@@ -951,7 +958,20 @@ public:
 
     // IAMStreamConfig
     HRESULT STDMETHODCALLTYPE SetFormat(AM_MEDIA_TYPE* pmt) override {
-        if (!pmt) return E_POINTER;
+        if (!pmt) {
+            // DirectShow IAMStreamConfig::SetFormat(NULL) resets to the default format
+            std::lock_guard<std::recursive_mutex> lock(mu_);
+            AM_MEDIA_TYPE* defMt = CreateMediaType(kSupportedFormats[0]);
+            if (defMt) {
+                ApplyFormatFromMediaType(defMt);
+                FreeMediaTypeContents(currentMt_);
+                CopyMediaTypeData(&currentMt_, defMt);
+                DeleteMediaTypeHeap(defMt);
+            }
+            VCamLog("Slot %d SetFormat(NULL) reset to %ux%u@%u %s",
+                    slot_, width_, height_, fps_, PixFmtName(pixFmt_));
+            return S_OK;
+        }
         if (QueryAccept(pmt) != S_OK) {
             VCamLog("Slot %d SetFormat rejected", slot_);
             return VFW_E_TYPE_NOT_ACCEPTED;
@@ -1087,6 +1107,7 @@ private:
     }
 
     void StreamLoop() {
+        const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         IMemAllocator* pAlloc = nullptr;
         IMemInputPin* pMemIn = nullptr;
         IReferenceClock* pClock = nullptr;
@@ -1108,6 +1129,7 @@ private:
             if (pAlloc) pAlloc->Release();
             if (pMemIn) pMemIn->Release();
             if (pClock) pClock->Release();
+            if (SUCCEEDED(coHr)) CoUninitialize();
             return;
         }
 
@@ -1116,6 +1138,8 @@ private:
         const DWORD bytesNeeded = CalcSampleSize(w, h, fmt);
         REFERENCE_TIME fallbackTime = 0;
         uint64_t tick = 0;
+        bool loggedGetBufErr = false;
+        bool loggedSizeErr = false;
 
         while (running_.load()) {
             const DWORD t0 = GetTickCount();
@@ -1123,13 +1147,18 @@ private:
             HRESULT hr = pAlloc->GetBuffer(&pSample, nullptr, nullptr, 0);
             if (FAILED(hr) || !pSample) {
                 if (!running_.load()) break;
+                if (!loggedGetBufErr) {
+                    VCamLog("Slot %d GetBuffer failed hr=0x%08lX", slot_, hr);
+                    loggedGetBufErr = true;
+                }
                 Sleep(4);
                 continue;
             }
 
             BYTE* pData = nullptr;
-            if (SUCCEEDED(pSample->GetPointer(&pData)) && pData &&
-                static_cast<DWORD>(pSample->GetSize()) >= bytesNeeded) {
+            const HRESULT ptrHr = pSample->GetPointer(&pData);
+            const long sampleSize = pSample->GetSize();
+            if (SUCCEEDED(ptrHr) && pData && sampleSize >= static_cast<long>(bytesNeeded)) {
                 reader_.FillFrame(pData, w, h, fmt, topDownRgb, tick);
                 pSample->SetActualDataLength(static_cast<long>(bytesNeeded));
 
@@ -1160,6 +1189,10 @@ private:
                         break;
                     }
                 }
+            } else if (!loggedSizeErr) {
+                VCamLog("Slot %d Sample invalid ptrHr=0x%08lX sampleSize=%ld need=%lu",
+                        slot_, ptrHr, sampleSize, bytesNeeded);
+                loggedSizeErr = true;
             }
             pSample->Release();
             ++tick;
@@ -1170,6 +1203,7 @@ private:
         if (pClock) pClock->Release();
         pAlloc->Release();
         pMemIn->Release();
+        if (SUCCEEDED(coHr)) CoUninitialize();
     }
 
     std::atomic<long> ref_;
@@ -1200,7 +1234,7 @@ public:
         : ref_(1), slot_(slot), clsid_(kSlotClsids[slot - 1]), state_(State_Stopped) {
         g_dllRefCount++;
         pin_ = new GendevCapturePin(this, slot);
-        VCamLog("Created Filter instance for slot %d", slot);
+        VCamLog("[VCam v2-fix] Created Filter instance for slot %d", slot);
     }
     ~GendevCameraFilter() {
         if (pin_) { pin_->StopStreaming(); pin_->Release(); pin_ = nullptr; }
@@ -1508,6 +1542,7 @@ extern "C" HRESULT STDAPICALLTYPE DllRegisterServer() {
     wchar_t pathBuf[MAX_PATH]{};
     GetModuleFileNameW(g_hInstance, pathBuf, MAX_PATH);
     std::wstring dllPath(pathBuf);
+    VCamLog("[VCam v2-fix] DllRegisterServer path=%ls bits=%zu", dllPath.c_str(), sizeof(void*) * 8);
 
     HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     HRESULT lastHr = S_OK;
