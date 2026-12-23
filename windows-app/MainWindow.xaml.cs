@@ -29,17 +29,33 @@ public partial class MainWindow : Window
 
         _discovery.PhoneDiscovered += OnPhoneDiscovered;
         _discovery.Start(Environment.MachineName + "-PC", activeSlots: 0, maxSlots: 8);
-        DllStatusText.Text = VirtualCameraBridge.FindVirtualCameraDll() is not null
-            ? "GendevVirtualCamera.dll ready — click Auto-Register Cams once"
-            : "DLL not bundled — use GitHub Release zip for virtual cameras";
+        RefreshVirtualCamStatus();
         Closed += (_, _) => ShutdownServices();
+    }
+
+    private void RefreshVirtualCamStatus()
+    {
+        if (VirtualCameraBridge.AreVirtualCamerasRegistered())
+        {
+            DllStatusText.Text = "Gendev Webcam 1–4 registered (ready for Zoom / Meet / OBS)";
+            RegisterCamBtn.Content = "Re-Register Cams";
+        }
+        else if (VirtualCameraBridge.FindVirtualCameraDll() is not null)
+        {
+            DllStatusText.Text = "DLL bundled — click Auto-Register Cams once";
+            RegisterCamBtn.Content = "Auto-Register Cams";
+        }
+        else
+        {
+            DllStatusText.Text = "DLL not found — download official GitHub Release zip";
+        }
     }
 
     private void RegisterVirtualCams_Click(object sender, RoutedEventArgs e)
     {
-        var (ok, message) = VirtualCameraBridge.TryRegisterVirtualCameras();
+        var (_, message) = VirtualCameraBridge.TryRegisterVirtualCameras();
         StatusText.Text = message;
-        DllStatusText.Text = ok ? "Gendev Webcam 1–4 registered" : "Registration incomplete";
+        RefreshVirtualCamStatus();
     }
 
     private void OnPhoneDiscovered(DiscoveredPhone phone)
@@ -82,18 +98,22 @@ public partial class MainWindow : Window
     {
         try
         {
-            Process.Start(new ProcessStartInfo("adb", "forward tcp:47471 tcp:47471")
+            // Forward BOTH control/H.264 port (47471) AND video frame port (47472) for USB mode
+            foreach (var port in new[] { 47471, 47472 })
             {
-                UseShellExecute = false,
-                CreateNoWindow = true
-            });
+                Process.Start(new ProcessStartInfo("adb", $"forward tcp:{port} tcp:{port}")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                })?.WaitForExit(3000);
+            }
             var session = _sessions[0];
             session.Host = "127.0.0.1";
             session.TcpPort = 47471;
             session.HttpPort = 47472;
             session.DeviceName = "USB Phone 1";
             _receivers[1].Start();
-            StatusText.Text = "USB ADB bridge forwarded (127.0.0.1:47471 → Gendev Webcam 1)";
+            StatusText.Text = "USB ADB bridge forwarded (47471 + 47472 → Gendev Webcam 1)";
         }
         catch (Exception ex)
         {

@@ -1,17 +1,30 @@
 using System.Diagnostics;
 using System.IO;
 using System.IO.MemoryMappedFiles;
+using Microsoft.Win32;
 
 namespace GendevWebcam.Windows.Services;
 
 /// <summary>
-/// Shared-memory IPC bridge feeding each smartphone slot (1..8) into its corresponding
-/// Windows Media Foundation virtual camera instance (`Gendev Webcam 1` .. `Gendev Webcam 8`).
-/// Includes 1-click automatic registration helper (self-elevating UAC when needed).
+/// Lock-free shared-memory pixel bridge feeding each smartphone slot (1..8) into
+/// GendevVirtualCamera.dll (DirectShow source filters: "Gendev Webcam 1" .. "Gendev Webcam 8").
+///
+/// Header layout (32 bytes, little-endian) matching SharedPixelHeader in GendevVirtualCamera.cpp:
+///   [0..7]   uint64 sequence    (incremented AFTER pixel bytes are written)
+///   [8..15]  int64  timestampUs
+///   [16..19] uint32 width       (<= 1920)
+///   [20..23] uint32 height      (<= 1080)
+///   [24..27] uint32 stride      (width * 4, top-down BGRA32)
+///   [28..31] uint32 active      (1 = live phone frame, 0 = standby card)
 /// </summary>
 public sealed class VirtualCameraBridge : IDisposable
 {
-    private const int SharedBufferBytes = 4 * 1024 * 1024; // 4 MB per camera slot
+    public const int MaxWidth = 1920;
+    public const int MaxHeight = 1080;
+    private const int HeaderSize = 32;
+    private const int SharedBufferBytes = HeaderSize + (MaxWidth * MaxHeight * 4); // ~8.3 MB per slot
+    private const string Slot1Clsid = "{7D4B63A1-9E20-4C8B-B110-474710000001}";
+
     private readonly Dictionary<int, MemoryMappedFile> _maps = new();
     private readonly Dictionary<int, MemoryMappedViewAccessor> _views = new();
     private readonly Dictionary<int, ulong> _sequences = new();
@@ -29,23 +42,37 @@ public sealed class VirtualCameraBridge : IDisposable
         return candidates.FirstOrDefault(File.Exists);
     }
 
+    public static bool AreVirtualCamerasRegistered()
+    {
+        try
+        {
+            using var key = Registry.ClassesRoot.OpenSubKey($@"CLSID\{Slot1Clsid}\InprocServer32");
+            var path = key?.GetValue(null) as string;
+            return !string.IsNullOrWhiteSpace(path) && File.Exists(path);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static (bool Success, string Message) TryRegisterVirtualCameras()
     {
         var dll = FindVirtualCameraDll();
         if (dll is null)
-            return (false, "GendevVirtualCamera.dll not found next to app. Use the GitHub Release zip.");
+            return (false, "GendevVirtualCamera.dll not found next to app. Download the official GitHub Release zip.");
 
         try
         {
             var psi = new ProcessStartInfo("regsvr32.exe", $"/s \"{dll}\"")
             {
                 UseShellExecute = true,
-                Verb = "runas" // Triggers standard Windows UAC prompt automatically
+                Verb = "runas"
             };
             using var proc = Process.Start(psi);
             proc?.WaitForExit(15000);
             return proc?.ExitCode == 0
-                ? (true, "Registered Gendev Webcam 1–4. Restart Zoom/Meet/OBS if open.")
+                ? (true, "Registered Gendev Webcam 1–4! Restart Zoom/Meet/OBS if open.")
                 : (false, $"Registration exited with code {proc?.ExitCode ?? -1}.");
         }
         catch (Exception ex)
@@ -54,42 +81,71 @@ public sealed class VirtualCameraBridge : IDisposable
         }
     }
 
-    public void PushCodecConfig(int slot, byte[] spsPps) => WriteSlotPacket(slot, spsPps, 0, flags: 0x01);
-
-    public void PushEncodedH264Frame(int slot, byte[] nalPayload, long timestampUs, bool isKeyFrame) =>
-        WriteSlotPacket(slot, nalPayload, timestampUs, flags: isKeyFrame ? 0x02u : 0x03u);
-
-    public void PushAudioPcmFrame(int slot, byte[] pcmPayload, long timestampUs) =>
-        WriteSlotPacket(slot, pcmPayload, timestampUs, flags: 0x04u);
-
-    private void WriteSlotPacket(int slot, byte[] payload, long timestampUs, uint flags)
+    public void PushBgra32Frame(int slot, byte[] bgraPixels, int width, int height, int stride, long timestampUs)
     {
-        if (payload.Length > SharedBufferBytes - 24) return;
+        if (slot < 1 || slot > 8 || width <= 0 || height <= 0) return;
+        if (width > MaxWidth || height > MaxHeight) return;
+        int byteCount = stride * height;
+        if (byteCount <= 0 || byteCount > bgraPixels.Length || byteCount > SharedBufferBytes - HeaderSize) return;
+
         lock (_gate)
         {
-            if (!_views.TryGetValue(slot, out var view))
-            {
-                var map = MemoryMappedFile.CreateOrOpen($"Local\\GendevWebcamSlot{slot}", SharedBufferBytes);
-                view = map.CreateViewAccessor(0, SharedBufferBytes);
-                _maps[slot] = map;
-                _views[slot] = view;
-                _sequences[slot] = 0;
-            }
-
+            var view = EnsureView(slot);
             var seq = _sequences[slot] + 1;
             _sequences[slot] = seq;
+
+            // Write metadata and pixels first, publish sequence last
             view.Write(8, timestampUs);
-            view.Write(16, (uint)payload.Length);
-            view.Write(20, flags);
-            view.WriteArray(24, payload, 0, payload.Length);
-            view.Write(0, seq); // publish sequence last for lock-free reader visibility
+            view.Write(16, (uint)width);
+            view.Write(20, (uint)height);
+            view.Write(24, (uint)stride);
+            view.Write(28, 1u); // active = 1
+            view.WriteArray(HeaderSize, bgraPixels, 0, byteCount);
+            view.Write(0, seq);
         }
+    }
+
+    public void MarkSlotStandby(int slot)
+    {
+        lock (_gate)
+        {
+            if (!_views.TryGetValue(slot, out var view)) return;
+            var seq = _sequences[slot] + 1;
+            _sequences[slot] = seq;
+            view.Write(28, 0u); // active = 0
+            view.Write(0, seq);
+        }
+    }
+
+    private MemoryMappedViewAccessor EnsureView(int slot)
+    {
+        if (_views.TryGetValue(slot, out var existing)) return existing;
+
+        MemoryMappedFile map;
+        try
+        {
+            map = MemoryMappedFile.CreateOrOpen($@"Global\GendevWebcamFrame_{slot}", SharedBufferBytes);
+        }
+        catch
+        {
+            // Non-admin interactive sessions share Local\ seamlessly with Zoom, Meet, Discord, and OBS
+            map = MemoryMappedFile.CreateOrOpen($@"Local\GendevWebcamFrame_{slot}", SharedBufferBytes);
+        }
+        var view = map.CreateViewAccessor(0, SharedBufferBytes);
+        _maps[slot] = map;
+        _views[slot] = view;
+        _sequences[slot] = 0;
+        return view;
     }
 
     public void Dispose()
     {
         lock (_gate)
         {
+            foreach (var slot in _views.Keys.ToList())
+            {
+                try { _views[slot].Write(28, 0u); } catch { }
+            }
             foreach (var v in _views.Values) v.Dispose();
             foreach (var m in _maps.Values) m.Dispose();
             _views.Clear();

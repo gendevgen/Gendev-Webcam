@@ -403,7 +403,7 @@ class WebcamViewModel(application: Application) : AndroidViewModel(application) 
                 val minIntervalNs = (1_000_000_000L / state.camera.fps.fps.coerceIn(15, 30))
                 if (nowNs - lastMjpegSentNs >= minIntervalNs) {
                     lastMjpegSentNs = nowNs
-                    yuvConverter.toJpeg(image, quality = 66)?.let { jpeg ->
+                    yuvConverter.toJpeg(image, quality = 78)?.let { jpeg ->
                         streamServer.broadcastMjpegFrame(jpeg)
                     }
                 }

@@ -90,7 +90,7 @@ fun ConnectScreen(
 
     val httpVideoUrl = "http://${state.telemetry.localIp}:${LanStreamServer.HTTP_MJPEG_PORT}/video"
     val h264TcpUrl = "${state.telemetry.localIp}:${LanStreamServer.H264_TCP_PORT}"
-    val adbCommand = "adb forward tcp:${LanStreamServer.H264_TCP_PORT} tcp:${LanStreamServer.H264_TCP_PORT}"
+    val adbCommand = "adb forward tcp:${LanStreamServer.H264_TCP_PORT} tcp:${LanStreamServer.H264_TCP_PORT} && adb forward tcp:${LanStreamServer.HTTP_MJPEG_PORT} tcp:${LanStreamServer.HTTP_MJPEG_PORT}"
 
     Column(
         modifier = modifier

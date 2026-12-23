@@ -4,15 +4,18 @@ using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using GendevWebcam.Windows.Models;
 
 namespace GendevWebcam.Windows.Services;
 
 /// <summary>
-/// Dual-path independent receiver per Android smartphone:
-///  1. Framed TCP H.264/Audio/Control client (port 47471) for ultra-low-latency streaming & remote commands.
-///  2. MJPEG preview stream decoder (port 47472/video) for zero-dependency live dashboard previews.
+/// Independent per-smartphone stream receiver:
+///  - TCP port 47471: Low-latency H.264/Audio/Telemetry/Remote-Control channel.
+///  - HTTP port 47472/video: Real-time MJPEG frame stream decoded directly into BGRA32 pixels
+///    for BOTH the WPF dashboard preview AND the DirectShow Virtual Camera shared memory ring
+///    ("Gendev Webcam 1" .. "Gendev Webcam 4" in Zoom, Meet, Discord, and OBS).
 /// </summary>
 public sealed class DeviceStreamReceiver : IDisposable
 {
@@ -22,6 +25,7 @@ public sealed class DeviceStreamReceiver : IDisposable
     private CancellationTokenSource? _cts;
     private TcpClient? _controlClient;
     private NetworkStream? _controlStream;
+    private byte[] _pixelBuffer = Array.Empty<byte>();
     private static readonly HttpClient SharedHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
 
     public DeviceStreamReceiver(DeviceSession session, VirtualCameraBridge vcam, Action<Action> uiDispatch)
@@ -38,7 +42,7 @@ public sealed class DeviceStreamReceiver : IDisposable
         _cts = new CancellationTokenSource();
         var token = _cts.Token;
         _ = Task.Run(() => RunH264ControlLoopAsync(token), token);
-        _ = Task.Run(() => RunMjpegPreviewLoopAsync(token), token);
+        _ = Task.Run(() => RunMjpegPixelLoopAsync(token), token);
     }
 
     public void Stop()
@@ -50,6 +54,7 @@ public sealed class DeviceStreamReceiver : IDisposable
         _controlClient = null;
         _cts?.Dispose();
         _cts = null;
+        _vcam.MarkSlotStandby(_session.Slot);
         _uiDispatch(() =>
         {
             _session.IsConnected = false;
@@ -89,7 +94,7 @@ public sealed class DeviceStreamReceiver : IDisposable
                     _session.IsConnected = true;
                     _session.IsLive = true;
                     _session.RttMs = (int)Math.Max(1, sw.ElapsedMilliseconds);
-                    _session.Status = "Connected (H.264 TCP)";
+                    _session.Status = "Live → " + _session.VirtualCameraName;
                 });
 
                 long bytesWindow = 0;
@@ -100,7 +105,6 @@ public sealed class DeviceStreamReceiver : IDisposable
                 {
                     await ReadExactAsync(_controlStream, header, ct);
                     byte pktType = header[0];
-                    long timestampUs = BinaryPrimitives.ReadInt64BigEndian(header.AsSpan(1, 8));
                     int payloadLen = BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(9, 4));
                     if (payloadLen <= 0 || payloadLen > 8 * 1024 * 1024) continue;
 
@@ -108,22 +112,13 @@ public sealed class DeviceStreamReceiver : IDisposable
                     await ReadExactAsync(_controlStream, payload, ct);
                     bytesWindow += 13 + payloadLen;
 
-                    switch (pktType)
+                    if (pktType == 0x02 || pktType == 0x03)
                     {
-                        case 0x01: // H.264 SPS/PPS
-                            _vcam.PushCodecConfig(_session.Slot, payload);
-                            break;
-                        case 0x02: // H.264 IDR Keyframe
-                        case 0x03: // H.264 P/B frame
-                            framesWindow++;
-                            _vcam.PushEncodedH264Frame(_session.Slot, payload, timestampUs, pktType == 0x02);
-                            break;
-                        case 0x04: // PCM16 mono 48kHz audio
-                            _vcam.PushAudioPcmFrame(_session.Slot, payload, timestampUs);
-                            break;
-                        case 0x05: // JSON status / pong
-                            HandleJsonPacket(payload);
-                            break;
+                        framesWindow++;
+                    }
+                    else if (pktType == 0x05)
+                    {
+                        HandleJsonPacket(payload);
                     }
 
                     if (metricClock.ElapsedMilliseconds >= 1000)
@@ -155,11 +150,11 @@ public sealed class DeviceStreamReceiver : IDisposable
         }
     }
 
-    private async Task RunMjpegPreviewLoopAsync(CancellationToken ct)
+    private async Task RunMjpegPixelLoopAsync(CancellationToken ct)
     {
         var url = $"http://{_session.Host}:{_session.HttpPort}/video";
         var buffer = new List<byte>(128 * 1024);
-        var chunk = new byte[16 * 1024];
+        var chunk = new byte[32 * 1024];
 
         while (!ct.IsCancellationRequested)
         {
@@ -175,27 +170,34 @@ public sealed class DeviceStreamReceiver : IDisposable
                     if (read <= 0) break;
                     for (int i = 0; i < read; i++) buffer.Add(chunk[i]);
 
-                    // Extract JPEG SOI (FF D8) .. EOI (FF D9)
                     while (true)
                     {
                         int soi = FindMarker(buffer, 0xFF, 0xD8, 0);
-                        if (soi < 0) { if (buffer.Count > 2) buffer.RemoveRange(0, buffer.Count - 2); break; }
+                        if (soi < 0)
+                        {
+                            if (buffer.Count > 2) buffer.RemoveRange(0, buffer.Count - 2);
+                            break;
+                        }
                         int eoi = FindMarker(buffer, 0xFF, 0xD9, soi + 2);
                         if (eoi < 0) break;
 
                         int len = (eoi + 2) - soi;
                         var jpeg = buffer.GetRange(soi, len).ToArray();
                         buffer.RemoveRange(0, eoi + 2);
-                        DecodePreviewFrame(jpeg);
+                        DecodeAndPublishFrame(jpeg);
                     }
                 }
             }
             catch (OperationCanceledException) { break; }
-            catch { try { await Task.Delay(2000, ct); } catch (OperationCanceledException) { break; } }
+            catch
+            {
+                _vcam.MarkSlotStandby(_session.Slot);
+                try { await Task.Delay(1800, ct); } catch (OperationCanceledException) { break; }
+            }
         }
     }
 
-    private void DecodePreviewFrame(byte[] jpegBytes)
+    private void DecodeAndPublishFrame(byte[] jpegBytes)
     {
         try
         {
@@ -206,7 +208,32 @@ public sealed class DeviceStreamReceiver : IDisposable
             bmp.StreamSource = ms;
             bmp.EndInit();
             bmp.Freeze();
-            _uiDispatch(() => _session.PreviewFrame = bmp);
+
+            // Convert to BGRA32 and push immediately into the DirectShow virtual camera shared memory
+            BitmapSource source = bmp;
+            if (source.Format != PixelFormats.Bgr32 && source.Format != PixelFormats.Bgra32)
+            {
+                var conv = new FormatConvertedBitmap(source, PixelFormats.Bgr32, null, 0);
+                conv.Freeze();
+                source = conv;
+            }
+
+            int width = Math.Min(source.PixelWidth, VirtualCameraBridge.MaxWidth);
+            int height = Math.Min(source.PixelHeight, VirtualCameraBridge.MaxHeight);
+            int stride = source.PixelWidth * 4;
+            int needed = stride * source.PixelHeight;
+            if (_pixelBuffer.Length < needed) _pixelBuffer = new byte[needed];
+            source.CopyPixels(_pixelBuffer, stride, 0);
+
+            long tsUs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1000L;
+            _vcam.PushBgra32Frame(_session.Slot, _pixelBuffer, width, height, stride, tsUs);
+
+            // Also update the WPF dashboard preview
+            _uiDispatch(() =>
+            {
+                _session.PreviewFrame = bmp;
+                _session.IsLive = true;
+            });
         }
         catch { }
     }

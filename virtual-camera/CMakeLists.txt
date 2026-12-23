@@ -10,12 +10,20 @@ if(WIN32)
     GendevVirtualCamera.def
   )
   target_link_libraries(GendevVirtualCamera PRIVATE
-    mfplat
-    mfuuid
+    strmiids
     ole32
     oleaut32
+    uuid
+    advapi32
+    user32
   )
-  target_compile_definitions(GendevVirtualCamera PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+  target_compile_definitions(GendevVirtualCamera PRIVATE
+    UNICODE
+    _UNICODE
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    _CRT_SECURE_NO_WARNINGS
+  )
 else()
-  message(STATUS "GendevVirtualCamera builds on Windows.")
+  message(STATUS "GendevVirtualCamera compiles on Windows x64 via MSVC.")
 endif()
