@@ -5,15 +5,33 @@ if (-not $isAdmin) {
     exit 0
 }
 
-$candidates = @(
+$dll64Candidates = @(
+    (Join-Path $PSScriptRoot "GendevVirtualCamera64.dll"),
     (Join-Path $PSScriptRoot "GendevVirtualCamera.dll"),
+    (Join-Path $PSScriptRoot "build64\Release\GendevVirtualCamera.dll"),
     (Join-Path $PSScriptRoot "build\Release\GendevVirtualCamera.dll"),
-    (Join-Path $PSScriptRoot "..\GendevVirtualCamera.dll")
+    (Join-Path $PSScriptRoot "..\GendevVirtualCamera64.dll")
 )
-$dllPath = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-if ($dllPath) {
-    regsvr32 /u /s "$dllPath"
-    Write-Host "Unregistered $dllPath."
-} else {
-    Write-Host "No GendevVirtualCamera.dll found."
+$dll32Candidates = @(
+    (Join-Path $PSScriptRoot "GendevVirtualCamera32.dll"),
+    (Join-Path $PSScriptRoot "build32\Release\GendevVirtualCamera.dll"),
+    (Join-Path $PSScriptRoot "..\GendevVirtualCamera32.dll")
+)
+$dll64 = $dll64Candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+$dll32 = $dll32Candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+if (-not $dll64 -and -not $dll32) {
+    Write-Host "No GendevVirtualCamera DLL found."
+    exit 0
+}
+if ($dll64) {
+    & "$env:SystemRoot\System32\regsvr32.exe" /u /s "$dll64"
+    Write-Host "Unregistered $dll64."
+}
+if ($dll32 -and [Environment]::Is64BitOperatingSystem) {
+    & "$env:SystemRoot\SysWOW64\regsvr32.exe" /u /s "$dll32"
+    Write-Host "Unregistered $dll32."
+} elseif ($dll32) {
+    & "$env:SystemRoot\System32\regsvr32.exe" /u /s "$dll32"
+    Write-Host "Unregistered $dll32."
 }

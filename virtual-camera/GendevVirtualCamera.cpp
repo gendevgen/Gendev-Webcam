@@ -34,6 +34,8 @@
 #include <algorithm>
 #include <climits>
 #include <cstdarg>
+#include <cstdlib>
+#include <cwchar>
 
 #pragma comment(lib, "strmiids.lib")
 #pragma comment(lib, "ole32.lib")
@@ -95,8 +97,10 @@ const FormatSpec kSupportedFormats[] = {
     { 1920, 1080, 30, PixFmt::YUY2  },
     { 1280, 720,  30, PixFmt::NV12  },
     { 640,  480,  30, PixFmt::NV12  },
+    { 1920, 1080, 30, PixFmt::NV12  },
     { 1280, 720,  30, PixFmt::RGB24 },
     { 640,  480,  30, PixFmt::RGB24 },
+    { 1920, 1080, 30, PixFmt::RGB24 },
     { 1280, 720,  30, PixFmt::RGB32 },
     { 640,  480,  30, PixFmt::RGB32 },
 };
@@ -144,6 +148,24 @@ std::wstring GuidToWString(const GUID& g) {
     wchar_t buf[64]{};
     StringFromGUID2(g, buf, 64);
     return buf;
+}
+
+std::wstring GetHostProcessExe() {
+    wchar_t exePath[MAX_PATH]{};
+    if (!GetModuleFileNameW(nullptr, exePath, MAX_PATH)) return L"<unknown>";
+    const wchar_t* slash = wcsrchr(exePath, L'\\');
+    return slash ? std::wstring(slash + 1) : std::wstring(exePath);
+}
+
+bool RecordSeenGuid(GUID* list, int& count, int maxCount, const GUID& g) {
+    for (int i = 0; i < count; ++i) {
+        if (list[i] == g) return false;
+    }
+    if (count < maxCount) {
+        list[count++] = g;
+        return true;
+    }
+    return false;
 }
 
 const char* PixFmtName(PixFmt fmt) {
@@ -346,40 +368,65 @@ private:
             }
             case PixFmt::RGB24: {
                 const size_t dstStride = (static_cast<size_t>(dstW) * 3 + 3) & ~static_cast<size_t>(3);
+                const bool sameSize = (srcW == dstW && srcH == dstH);
                 for (uint32_t dy = 0; dy < dstH; ++dy) {
-                    const uint32_t sy = (dy * srcH) / dstH;
+                    const uint32_t sy = sameSize ? dy : (dy * srcH) / dstH;
                     const uint32_t outY = topDownRgb ? dy : (dstH - 1 - dy);
                     const BYTE* srcRow = srcBase + static_cast<size_t>(sy) * srcStride;
                     BYTE* dstRow = dst + static_cast<size_t>(outY) * dstStride;
-                    for (uint32_t dx = 0; dx < dstW; ++dx) {
-                        const uint32_t sx = (dx * srcW) / dstW;
-                        const BYTE* p = srcRow + static_cast<size_t>(sx) * 4;
-                        dstRow[dx * 3 + 0] = p[0]; // B
-                        dstRow[dx * 3 + 1] = p[1]; // G
-                        dstRow[dx * 3 + 2] = p[2]; // R
+                    if (sameSize) {
+                        for (uint32_t dx = 0; dx < dstW; ++dx) {
+                            const BYTE* p = srcRow + static_cast<size_t>(dx) * 4;
+                            dstRow[dx * 3 + 0] = p[0]; // B
+                            dstRow[dx * 3 + 1] = p[1]; // G
+                            dstRow[dx * 3 + 2] = p[2]; // R
+                        }
+                    } else {
+                        for (uint32_t dx = 0; dx < dstW; ++dx) {
+                            const uint32_t sx = (dx * srcW) / dstW;
+                            const BYTE* p = srcRow + static_cast<size_t>(sx) * 4;
+                            dstRow[dx * 3 + 0] = p[0]; // B
+                            dstRow[dx * 3 + 1] = p[1]; // G
+                            dstRow[dx * 3 + 2] = p[2]; // R
+                        }
                     }
                 }
                 break;
             }
             case PixFmt::YUY2: {
                 const uint32_t pairs = dstW / 2;
+                const bool sameSize = (srcW == dstW && srcH == dstH);
                 for (uint32_t dy = 0; dy < dstH; ++dy) {
-                    const uint32_t sy = (dy * srcH) / dstH;
+                    const uint32_t sy = sameSize ? dy : (dy * srcH) / dstH;
                     const BYTE* srcRow = srcBase + static_cast<size_t>(sy) * srcStride;
                     BYTE* dstRow = dst + static_cast<size_t>(dy) * dstW * 2;
-                    for (uint32_t p = 0; p < pairs; ++p) {
-                        const uint32_t x0 = p * 2;
-                        const uint32_t sx0 = (x0 * srcW) / dstW;
-                        const uint32_t sx1 = ((x0 + 1) * srcW) / dstW;
-                        const BYTE* p0 = srcRow + static_cast<size_t>(sx0) * 4;
-                        const BYTE* p1 = srcRow + static_cast<size_t>(sx1) * 4;
-                        int y0, u0, v0, y1, u1, v1;
-                        BgraToYuv(p0[0], p0[1], p0[2], y0, u0, v0);
-                        BgraToYuv(p1[0], p1[1], p1[2], y1, u1, v1);
-                        dstRow[p * 4 + 0] = ClampByte(y0);
-                        dstRow[p * 4 + 1] = ClampByte((u0 + u1) >> 1);
-                        dstRow[p * 4 + 2] = ClampByte(y1);
-                        dstRow[p * 4 + 3] = ClampByte((v0 + v1) >> 1);
+                    if (sameSize) {
+                        for (uint32_t p = 0; p < pairs; ++p) {
+                            const BYTE* p0 = srcRow + static_cast<size_t>(p) * 8;
+                            const BYTE* p1 = p0 + 4;
+                            int y0, u0, v0, y1, u1, v1;
+                            BgraToYuv(p0[0], p0[1], p0[2], y0, u0, v0);
+                            BgraToYuv(p1[0], p1[1], p1[2], y1, u1, v1);
+                            dstRow[p * 4 + 0] = ClampByte(y0);
+                            dstRow[p * 4 + 1] = ClampByte((u0 + u1) >> 1);
+                            dstRow[p * 4 + 2] = ClampByte(y1);
+                            dstRow[p * 4 + 3] = ClampByte((v0 + v1) >> 1);
+                        }
+                    } else {
+                        for (uint32_t p = 0; p < pairs; ++p) {
+                            const uint32_t x0 = p * 2;
+                            const uint32_t sx0 = (x0 * srcW) / dstW;
+                            const uint32_t sx1 = ((x0 + 1) * srcW) / dstW;
+                            const BYTE* p0 = srcRow + static_cast<size_t>(sx0) * 4;
+                            const BYTE* p1 = srcRow + static_cast<size_t>(sx1) * 4;
+                            int y0, u0, v0, y1, u1, v1;
+                            BgraToYuv(p0[0], p0[1], p0[2], y0, u0, v0);
+                            BgraToYuv(p1[0], p1[1], p1[2], y1, u1, v1);
+                            dstRow[p * 4 + 0] = ClampByte(y0);
+                            dstRow[p * 4 + 1] = ClampByte((u0 + u1) >> 1);
+                            dstRow[p * 4 + 2] = ClampByte(y1);
+                            dstRow[p * 4 + 3] = ClampByte((v0 + v1) >> 1);
+                        }
                     }
                 }
                 break;
@@ -387,21 +434,35 @@ private:
             case PixFmt::NV12: {
                 BYTE* yPlane = dst;
                 BYTE* uvPlane = dst + static_cast<size_t>(dstW) * dstH;
+                const bool sameSize = (srcW == dstW && srcH == dstH);
                 for (uint32_t dy = 0; dy < dstH; ++dy) {
-                    const uint32_t sy = (dy * srcH) / dstH;
+                    const uint32_t sy = sameSize ? dy : (dy * srcH) / dstH;
                     const BYTE* srcRow = srcBase + static_cast<size_t>(sy) * srcStride;
                     BYTE* yRow = yPlane + static_cast<size_t>(dy) * dstW;
                     const bool writeUv = (dy & 1u) == 0;
                     BYTE* uvRow = uvPlane + static_cast<size_t>(dy >> 1) * dstW;
-                    for (uint32_t dx = 0; dx < dstW; ++dx) {
-                        const uint32_t sx = (dx * srcW) / dstW;
-                        const BYTE* p = srcRow + static_cast<size_t>(sx) * 4;
-                        int y, u, v;
-                        BgraToYuv(p[0], p[1], p[2], y, u, v);
-                        yRow[dx] = ClampByte(y);
-                        if (writeUv && (dx & 1u) == 0) {
-                            uvRow[dx] = ClampByte(u);
-                            uvRow[dx + 1] = ClampByte(v);
+                    if (sameSize) {
+                        for (uint32_t dx = 0; dx < dstW; ++dx) {
+                            const BYTE* p = srcRow + static_cast<size_t>(dx) * 4;
+                            int y, u, v;
+                            BgraToYuv(p[0], p[1], p[2], y, u, v);
+                            yRow[dx] = ClampByte(y);
+                            if (writeUv && (dx & 1u) == 0) {
+                                uvRow[dx] = ClampByte(u);
+                                uvRow[dx + 1] = ClampByte(v);
+                            }
+                        }
+                    } else {
+                        for (uint32_t dx = 0; dx < dstW; ++dx) {
+                            const uint32_t sx = (dx * srcW) / dstW;
+                            const BYTE* p = srcRow + static_cast<size_t>(sx) * 4;
+                            int y, u, v;
+                            BgraToYuv(p[0], p[1], p[2], y, u, v);
+                            yRow[dx] = ClampByte(y);
+                            if (writeUv && (dx & 1u) == 0) {
+                                uvRow[dx] = ClampByte(u);
+                                uvRow[dx + 1] = ClampByte(v);
+                            }
                         }
                     }
                 }
@@ -415,7 +476,14 @@ private:
         const std::wstring globalName = L"Global\\GendevWebcamFrame_" + std::to_wstring(slot_);
         const std::wstring localName = L"Local\\GendevWebcamFrame_" + std::to_wstring(slot_);
         hMap_ = OpenFileMappingW(FILE_MAP_READ, FALSE, globalName.c_str());
-        if (!hMap_) hMap_ = OpenFileMappingW(FILE_MAP_READ, FALSE, localName.c_str());
+        if (!hMap_) {
+            const DWORD globalErr = GetLastError();
+            if (globalErr == ERROR_ACCESS_DENIED && !loggedAccessDenied_) {
+                VCamLog("Slot %d OpenFileMappingW(Global) ACCESS_DENIED (check if Desktop app runs as Admin while Zoom runs standard user)", slot_);
+                loggedAccessDenied_ = true;
+            }
+            hMap_ = OpenFileMappingW(FILE_MAP_READ, FALSE, localName.c_str());
+        }
         if (hMap_) {
             view_ = reinterpret_cast<const BYTE*>(MapViewOfFile(hMap_, FILE_MAP_READ, 0, 0, kSharedMapSize));
             if (!view_) {
@@ -463,6 +531,7 @@ private:
     int slot_;
     HANDLE hMap_ = nullptr;
     const BYTE* view_ = nullptr;
+    bool loggedAccessDenied_ = false;
     std::vector<uint32_t> standbyBgra_;
 };
 
@@ -572,8 +641,9 @@ private:
     int idx_;
 };
 
-// --- Capture Output Pin (IPin + IAMStreamConfig + IKsPropertySet + IAMPushSource) ---
-class GendevCapturePin final : public IPin, public IAMStreamConfig, public IKsPropertySet, public IAMPushSource {
+// --- Capture Output Pin (IPin + IAMStreamConfig + IKsPropertySet + IAMPushSource + IAMBufferNegotiation) ---
+class GendevCapturePin final : public IPin, public IAMStreamConfig, public IKsPropertySet,
+                               public IAMPushSource, public IAMBufferNegotiation {
 public:
     GendevCapturePin(GendevCameraFilter* filter, int slot)
         : ref_(1), filter_(filter), slot_(slot), reader_(slot) {
@@ -673,7 +743,12 @@ public:
             *ppv = static_cast<IKsPropertySet*>(this);
         } else if (riid == IID_IAMPushSource || riid == IID_IAMLatency) {
             *ppv = static_cast<IAMPushSource*>(this);
+        } else if (riid == IID_IAMBufferNegotiation) {
+            *ppv = static_cast<IAMBufferNegotiation*>(this);
         } else {
+            if (RecordSeenGuid(seenPinGuids_, seenPinGuidCount_, 24, riid)) {
+                VCamLog("Slot %d Pin QueryInterface E_NOINTERFACE %ls", slot_, GuidToWString(riid).c_str());
+            }
             *ppv = nullptr;
             return E_NOINTERFACE;
         }
@@ -710,9 +785,9 @@ public:
                         VCamLog("Slot %d Connected using requested %s media type",
                                 slot_, (pmt->formattype == FORMAT_VideoInfo2) ? "VideoInfo2" : "VideoInfo");
                     } else {
-                        VCamLog("Slot %d ReceiveConnection rejected requested mt hr=0x%08lX", slot_, hr);
+                        VCamLog("Slot %d ReceiveConnection rejected requested mt hr=0x%08lX — falling back to supported formats",
+                                slot_, hr);
                         DeleteMediaTypeHeap(tryMt);
-                        return hr;
                     }
                 } else {
                     if (tryMt) CoTaskMemFree(tryMt);
@@ -749,6 +824,9 @@ public:
         }
 
         // Record connection immediately so re-entrant ConnectedTo()/ConnectionMediaType() calls succeed
+        DWORD requiredBytes = 0;
+        ALLOCATOR_PROPERTIES suggested{};
+        bool hasSuggested = false;
         {
             std::lock_guard<std::recursive_mutex> lock(mu_);
             if (connectedPin_) {
@@ -757,8 +835,13 @@ public:
                 return VFW_E_ALREADY_CONNECTED;
             }
             ApplyFormatFromMediaType(acceptedMt);
+            requiredBytes = CalcSampleSize(width_, height_, pixFmt_);
             FreeMediaTypeContents(currentMt_);
             CopyMediaTypeData(&currentMt_, acceptedMt);
+            currentMt_.bFixedSizeSamples = TRUE;
+            currentMt_.lSampleSize = requiredBytes;
+            suggested = suggestedAllocProps_;
+            hasSuggested = hasSuggestedAllocProps_;
             connectedPin_ = pReceivePin;
             connectedPin_->AddRef();
         }
@@ -770,6 +853,7 @@ public:
                     connectedPin_->Release();
                     connectedPin_ = nullptr;
                 }
+                negotiatedAllocProps_ = {};
             }
             pReceivePin->Disconnect();
             DeleteMediaTypeHeap(acceptedMt);
@@ -777,7 +861,8 @@ public:
 
         IMemInputPin* pMemIn = nullptr;
         HRESULT hr = pReceivePin->QueryInterface(IID_IMemInputPin, reinterpret_cast<void**>(&pMemIn));
-        VCamLog("Slot %d QueryInterface(IMemInputPin) hr=0x%08lX", slot_, hr);
+        VCamLog("Slot %d QueryInterface(IMemInputPin) hr=0x%08lX requiredBytes=%lu (mt.lSampleSize=%lu)",
+                slot_, hr, requiredBytes, acceptedMt->lSampleSize);
         if (FAILED(hr) || !pMemIn) {
             rollbackConnection();
             return VFW_E_NO_TRANSPORT;
@@ -804,21 +889,28 @@ public:
 
         ALLOCATOR_PROPERTIES req{}, actual{};
         pMemIn->GetAllocatorRequirements(&req);
+        if (hasSuggested) {
+            if (suggested.cBuffers > req.cBuffers) req.cBuffers = suggested.cBuffers;
+            if (suggested.cbBuffer > req.cbBuffer) req.cbBuffer = suggested.cbBuffer;
+            if (suggested.cbAlign > req.cbAlign) req.cbAlign = suggested.cbAlign;
+            if (suggested.cbPrefix > req.cbPrefix) req.cbPrefix = suggested.cbPrefix;
+        }
         if (req.cBuffers < 3) req.cBuffers = 3;
-        if (req.cbBuffer < static_cast<long>(acceptedMt->lSampleSize))
-            req.cbBuffer = static_cast<long>(acceptedMt->lSampleSize);
+        if (req.cbBuffer < static_cast<long>(requiredBytes))
+            req.cbBuffer = static_cast<long>(requiredBytes);
         if (req.cbAlign < 1) req.cbAlign = 1;
+        if (req.cbPrefix < 0) req.cbPrefix = 0;
 
         hr = pAlloc->SetProperties(&req, &actual);
-        VCamLog("Slot %d SetProperties hr=0x%08lX req=(%ld,%ld,%ld) actual=(%ld,%ld,%ld)",
-                slot_, hr, req.cBuffers, req.cbBuffer, req.cbAlign,
-                actual.cBuffers, actual.cbBuffer, actual.cbAlign);
+        VCamLog("Slot %d SetProperties hr=0x%08lX req=(%ld,%ld,%ld,%ld) actual=(%ld,%ld,%ld,%ld)",
+                slot_, hr, req.cBuffers, req.cbBuffer, req.cbAlign, req.cbPrefix,
+                actual.cBuffers, actual.cbBuffer, actual.cbAlign, actual.cbPrefix);
 
-        const bool allocTooSmall = SUCCEEDED(hr) && actual.cbBuffer < static_cast<long>(acceptedMt->lSampleSize);
+        const bool allocTooSmall = SUCCEEDED(hr) && actual.cbBuffer < static_cast<long>(requiredBytes);
         if ((FAILED(hr) || allocTooSmall) && !usedFallbackAlloc) {
             if (allocTooSmall) {
                 VCamLog("Slot %d Receiver allocator too small (%ld < %ld) — using CLSID_MemoryAllocator",
-                        slot_, actual.cbBuffer, static_cast<long>(acceptedMt->lSampleSize));
+                        slot_, actual.cbBuffer, static_cast<long>(requiredBytes));
             }
             pAlloc->Release();
             pAlloc = nullptr;
@@ -828,13 +920,13 @@ public:
             if (SUCCEEDED(hr) && pAlloc) {
                 actual = {};
                 hr = pAlloc->SetProperties(&req, &actual);
-                VCamLog("Slot %d Fallback SetProperties hr=0x%08lX actual=(%ld,%ld,%ld)",
-                        slot_, hr, actual.cBuffers, actual.cbBuffer, actual.cbAlign);
+                VCamLog("Slot %d Fallback SetProperties hr=0x%08lX actual=(%ld,%ld,%ld,%ld)",
+                        slot_, hr, actual.cBuffers, actual.cbBuffer, actual.cbAlign, actual.cbPrefix);
             }
         }
-        if (FAILED(hr) || !pAlloc || actual.cbBuffer < static_cast<long>(acceptedMt->lSampleSize)) {
+        if (FAILED(hr) || !pAlloc || actual.cbBuffer < static_cast<long>(requiredBytes)) {
             VCamLog("Slot %d Final allocator unsuitable hr=0x%08lX actual.cbBuffer=%ld need=%ld",
-                    slot_, hr, actual.cbBuffer, static_cast<long>(acceptedMt->lSampleSize));
+                    slot_, hr, actual.cbBuffer, static_cast<long>(requiredBytes));
             if (pAlloc) pAlloc->Release();
             pMemIn->Release();
             rollbackConnection();
@@ -861,6 +953,7 @@ public:
             if (allocator_) allocator_->Release();
             memInputPin_ = pMemIn;
             allocator_ = pAlloc;
+            negotiatedAllocProps_ = actual;
         }
         VCamLog("Slot %d Connect returning S_OK", slot_);
         return S_OK;
@@ -935,6 +1028,7 @@ public:
         } else {
             return S_FALSE;
         }
+        if (bih->biSize < sizeof(BITMAPINFOHEADER)) return S_FALSE;
         const LONG w = bih->biWidth;
         const LONG h = std::abs(bih->biHeight);
         if (w <= 0 || h <= 0 || w > static_cast<LONG>(kMaxWidth) || h > static_cast<LONG>(kMaxHeight))
@@ -978,10 +1072,13 @@ public:
         }
         std::lock_guard<std::recursive_mutex> lock(mu_);
         ApplyFormatFromMediaType(pmt);
+        const DWORD reqBytes = CalcSampleSize(width_, height_, pixFmt_);
         FreeMediaTypeContents(currentMt_);
         CopyMediaTypeData(&currentMt_, pmt);
-        VCamLog("Slot %d SetFormat %ux%u@%u %s topDown=%d",
-                slot_, width_, height_, fps_, PixFmtName(pixFmt_), topDownRgb_ ? 1 : 0);
+        currentMt_.bFixedSizeSamples = TRUE;
+        currentMt_.lSampleSize = reqBytes;
+        VCamLog("Slot %d SetFormat %ux%u@%u %s topDown=%d bytes=%lu",
+                slot_, width_, height_, fps_, PixFmtName(pixFmt_), topDownRgb_ ? 1 : 0, reqBytes);
         return S_OK;
     }
 
@@ -1080,6 +1177,25 @@ public:
     }
     HRESULT STDMETHODCALLTYPE SetMaxStreamOffset(REFERENCE_TIME) override { return S_OK; }
 
+    // IAMBufferNegotiation (queried by Zoom / WebRTC / OBS before allocator negotiation)
+    HRESULT STDMETHODCALLTYPE SuggestAllocatorProperties(const ALLOCATOR_PROPERTIES* pprop) override {
+        if (!pprop) return E_POINTER;
+        std::lock_guard<std::recursive_mutex> lock(mu_);
+        if (connectedPin_) return VFW_E_ALREADY_CONNECTED;
+        suggestedAllocProps_ = *pprop;
+        hasSuggestedAllocProps_ = true;
+        VCamLog("Slot %d SuggestAllocatorProperties (%ld,%ld,%ld,%ld)",
+                slot_, pprop->cBuffers, pprop->cbBuffer, pprop->cbAlign, pprop->cbPrefix);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetAllocatorProperties(ALLOCATOR_PROPERTIES* pprop) override {
+        if (!pprop) return E_POINTER;
+        std::lock_guard<std::recursive_mutex> lock(mu_);
+        if (!connectedPin_) return E_UNEXPECTED;
+        *pprop = negotiatedAllocProps_;
+        return S_OK;
+    }
+
 private:
     void ApplyFormatFromMediaType(const AM_MEDIA_TYPE* pmt) {
         if (!pmt) return;
@@ -1136,10 +1252,12 @@ private:
         const DWORD frameMs = std::max<DWORD>(16, 1000 / std::max<uint32_t>(1, fps));
         const REFERENCE_TIME frameRt = 10000000LL / std::max<uint32_t>(1, fps);
         const DWORD bytesNeeded = CalcSampleSize(w, h, fmt);
-        REFERENCE_TIME fallbackTime = 0;
+        REFERENCE_TIME lastEndRt = 0;
         uint64_t tick = 0;
+        int consecutiveFailures = 0;
         bool loggedGetBufErr = false;
         bool loggedSizeErr = false;
+        bool loggedSFalse = false;
 
         while (running_.load()) {
             const DWORD t0 = GetTickCount();
@@ -1162,18 +1280,26 @@ private:
                 reader_.FillFrame(pData, w, h, fmt, topDownRgb, tick);
                 pSample->SetActualDataLength(static_cast<long>(bytesNeeded));
 
-                REFERENCE_TIME start = fallbackTime;
+                REFERENCE_TIME start = lastEndRt;
                 if (pClock) {
                     REFERENCE_TIME now = 0;
                     if (SUCCEEDED(pClock->GetTime(&now)) && now >= tStart_) {
-                        start = now - tStart_ + streamOffset_;
+                        const REFERENCE_TIME clockStart = now - tStart_ + streamOffset_;
+                        // Strictly monotonic timestamps; avoid massive jumps if clock epoch differs
+                        if (clockStart >= lastEndRt && (lastEndRt == 0 || (clockStart - lastEndRt) < 50000000LL)) {
+                            start = clockStart;
+                        }
                     }
                 }
                 REFERENCE_TIME end = start + frameRt;
+                LONGLONG mediaStart = static_cast<LONGLONG>(tick);
+                LONGLONG mediaEnd = mediaStart + 1;
                 pSample->SetTime(&start, &end);
+                pSample->SetMediaTime(&mediaStart, &mediaEnd);
                 pSample->SetSyncPoint(TRUE);
+                pSample->SetPreroll(FALSE);
                 pSample->SetDiscontinuity(tick == 0 ? TRUE : FALSE);
-                fallbackTime = end;
+                lastEndRt = end;
 
                 hr = pMemIn->Receive(pSample);
                 if (tick == 0) {
@@ -1181,13 +1307,26 @@ private:
                 } else if (tick == 30) {
                     VCamLog("Slot %d reached 30 frames (last hr=0x%08lX)", slot_, hr);
                 }
-                if (hr != S_OK && (tick == 0 || tick > 5)) {
-                    VCamLog("Slot %d Receive returned hr=0x%08lX (tick=%llu)", slot_, hr,
-                            static_cast<unsigned long long>(tick));
-                    if (tick > 5) {
+
+                if (hr == S_FALSE) {
+                    // DirectShow allows S_FALSE during cueing/state transitions; keep streaming!
+                    consecutiveFailures = 0;
+                    if (!loggedSFalse) {
+                        VCamLog("Slot %d Receive returned S_FALSE (tick=%llu) — continuing", slot_,
+                                static_cast<unsigned long long>(tick));
+                        loggedSFalse = true;
+                    }
+                } else if (FAILED(hr)) {
+                    ++consecutiveFailures;
+                    VCamLog("Slot %d Receive FAILED hr=0x%08lX (tick=%llu fail=%d)", slot_, hr,
+                            static_cast<unsigned long long>(tick), consecutiveFailures);
+                    if (!running_.load() || consecutiveFailures >= 5) {
                         pSample->Release();
                         break;
                     }
+                    Sleep(10);
+                } else {
+                    consecutiveFailures = 0;
                 }
             } else if (!loggedSizeErr) {
                 VCamLog("Slot %d Sample invalid ptrHr=0x%08lX sampleSize=%ld need=%lu",
@@ -1218,6 +1357,11 @@ private:
     REFERENCE_TIME tStart_ = 0;
     REFERENCE_TIME streamOffset_ = 0;
     AM_MEDIA_TYPE currentMt_{};
+    ALLOCATOR_PROPERTIES suggestedAllocProps_{};
+    bool hasSuggestedAllocProps_ = false;
+    ALLOCATOR_PROPERTIES negotiatedAllocProps_{};
+    GUID seenPinGuids_[24]{};
+    int seenPinGuidCount_ = 0;
     uint32_t width_ = 1280;
     uint32_t height_ = 720;
     uint32_t fps_ = 30;
@@ -1234,7 +1378,8 @@ public:
         : ref_(1), slot_(slot), clsid_(kSlotClsids[slot - 1]), state_(State_Stopped) {
         g_dllRefCount++;
         pin_ = new GendevCapturePin(this, slot);
-        VCamLog("[VCam v2-fix] Created Filter instance for slot %d", slot);
+        VCamLog("[VCam v3-zoom] Created Filter instance for slot %d host=%ls bits=%zu",
+                slot, GetHostProcessExe().c_str(), sizeof(void*) * 8);
     }
     ~GendevCameraFilter() {
         if (pin_) { pin_->StopStreaming(); pin_->Release(); pin_ = nullptr; }
@@ -1252,6 +1397,9 @@ public:
         } else if (riid == IID_IAMFilterMiscFlags) {
             *ppv = static_cast<IAMFilterMiscFlags*>(this);
         } else {
+            if (RecordSeenGuid(seenFilterGuids_, seenFilterGuidCount_, 24, riid)) {
+                VCamLog("Slot %d Filter QueryInterface E_NOINTERFACE %ls", slot_, GuidToWString(riid).c_str());
+            }
             *ppv = nullptr;
             return E_NOINTERFACE;
         }
@@ -1376,6 +1524,8 @@ private:
     IReferenceClock* clock_ = nullptr;
     GendevCapturePin* pin_ = nullptr;
     std::wstring filterName_;
+    GUID seenFilterGuids_[24]{};
+    int seenFilterGuidCount_ = 0;
 };
 
 HRESULT STDMETHODCALLTYPE GendevCapturePin::QueryPinInfo(PIN_INFO* pInfo) {
@@ -1466,6 +1616,9 @@ HRESULT RegisterSingleSlot(int slot, const std::wstring& dllPath) {
         rf2.cPins2 = 1;
         rf2.rgPins2 = &pinDesc;
 
+        // Clear any stale FilterData blob before registering fresh capabilities
+        mapper->UnregisterFilter(&CLSID_VideoInputDeviceCategory, friendly.c_str(), kSlotClsids[slot - 1]);
+
         IMoniker* pMoniker = nullptr;
         hr = mapper->RegisterFilter(
             kSlotClsids[slot - 1],
@@ -1475,7 +1628,7 @@ HRESULT RegisterSingleSlot(int slot, const std::wstring& dllPath) {
             friendly.c_str(),
             &rf2);
 
-        // Write distinct DevicePath & FriendlyName into PropertyBag (critical for Zoom/Chromium/Meet)
+        // Write distinct DevicePath, FriendlyName & Description into PropertyBag (critical for Zoom/Chromium/Meet)
         if (SUCCEEDED(hr) && pMoniker) {
             IPropertyBag* pBag = nullptr;
             if (SUCCEEDED(pMoniker->BindToStorage(nullptr, nullptr, IID_IPropertyBag, reinterpret_cast<void**>(&pBag))) && pBag) {
@@ -1488,6 +1641,7 @@ HRESULT RegisterSingleSlot(int slot, const std::wstring& dllPath) {
 
                 var.bstrVal = SysAllocString(friendly.c_str());
                 pBag->Write(L"FriendlyName", &var);
+                pBag->Write(L"Description", &var);
                 SysFreeString(var.bstrVal);
                 pBag->Release();
             }
@@ -1542,7 +1696,7 @@ extern "C" HRESULT STDAPICALLTYPE DllRegisterServer() {
     wchar_t pathBuf[MAX_PATH]{};
     GetModuleFileNameW(g_hInstance, pathBuf, MAX_PATH);
     std::wstring dllPath(pathBuf);
-    VCamLog("[VCam v2-fix] DllRegisterServer path=%ls bits=%zu", dllPath.c_str(), sizeof(void*) * 8);
+    VCamLog("[VCam v3-zoom] DllRegisterServer path=%ls bits=%zu", dllPath.c_str(), sizeof(void*) * 8);
 
     HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     HRESULT lastHr = S_OK;
